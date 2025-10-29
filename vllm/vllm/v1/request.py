@@ -118,6 +118,9 @@ class Request:
         if block_hasher is not None:
             self.get_hash_new_full_blocks = partial(block_hasher, self)
             self.block_hashes = self.get_hash_new_full_blocks()
+        
+        # Liang: 添加num_new_tokens中间变量
+        self.num_new_tokens = 0
 
     @classmethod
     def from_engine_core_request(

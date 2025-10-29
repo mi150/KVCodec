@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generator, Optional, Union
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 # Third Party
 from vllm.config import (
@@ -690,6 +691,13 @@ class LMCacheConnectorV1Impl:
         else:
             self.api_server = None  # type: ignore[assignment]
             self.plugin_launcher = None  # type: ignore[assignment]
+
+        # Liang: 添加finished_recving for async执行
+        self.finished_recving: set[str] = set()
+
+        # Liang: 添加线程池，最大并发worker为1
+        self._executor = ThreadPoolExecutor(max_workers=1)
+
         logger.info(
             f"LMCache initialized for role {role} with version {utils.get_version()}, "
             f"vllm version {VLLM_VERSION}, "
@@ -797,10 +805,10 @@ class LMCacheConnectorV1Impl:
         assert len(self.kv_caches) > 0
         kvcaches = list(self.kv_caches.values())
 
-        attn_metadata = forward_context.attn_metadata
-        if attn_metadata is None:
-            logger.debug("In connector.start_load_kv, but the attn_metadata is None")
-            return
+        # attn_metadata = forward_context.attn_metadata
+        # if attn_metadata is None:
+        #     logger.debug("In connector.start_load_kv, but the attn_metadata is None")
+        #     return
 
         assert self.lmcache_engine is not None
 
@@ -808,83 +816,117 @@ class LMCacheConnectorV1Impl:
 
         self.layerwise_retrievers = []
 
+        # Liang: 找到最后一个需要加载的请求索引
+        last_idx = -1
         for idx, request in enumerate(metadata.requests):
             if request.load_spec is None:
                 continue
             last_idx = idx
 
+        # Liang: 使用线程池异步执行每个请求的KV加载
+        futures = []
         for idx, request in enumerate(metadata.requests):
             if request.load_spec is None:
                 continue
-
-            tokens = request.token_ids
-            # TODO: have a pre-allocated buffer to hold the slot_mappings
-            slot_mapping = request.slot_mapping.cuda()
-            assert len(tokens) == len(slot_mapping)
-
-            self._stats_monitor.update_interval_vllm_hit_tokens(
-                request.load_spec.vllm_cached_tokens
+            
+            is_last = (idx == last_idx)
+            # 提交任务到线程池
+            self._executor.submit(
+                self._async_start_load_kv_single_request,
+                request,
+                kvcaches,
+                is_last
             )
-            token_mask = torch.ones(len(tokens), dtype=torch.bool)
-            masked_token_count = (
-                request.load_spec.vllm_cached_tokens
-                // self._lmcache_chunk_size
-                * self._lmcache_chunk_size
-            )
-            token_mask[:masked_token_count] = False
+    
+    def _async_start_load_kv_single_request(
+        self, 
+        request: ReqMeta, 
+        kvcaches: list[torch.Tensor],
+        is_last: bool,
+    ) -> None:
+        """在线程中异步执行单个请求的KV加载操作
+        
+        Args:
+            request: 请求元数据
+            kvcaches: KV缓存列表
+            is_last: 是否是最后一个请求
+        """
+        if request.load_spec is None:
+            return
 
-            lmcache_cached_tokens = request.load_spec.lmcache_cached_tokens
-            if self.use_layerwise:
-                if idx == last_idx:
-                    sync = True
-                else:
-                    sync = False
-                # NOTE(Jiayi): Perform blending before layerwise prefix caching
-                if self.enable_blending:
-                    # TODO(Jiayi): Need to make prefix caching and blending compatible
-                    self.blender.blend(
-                        tokens[:lmcache_cached_tokens],
-                        token_mask[:lmcache_cached_tokens],
-                        kvcaches=kvcaches,
-                        slot_mapping=slot_mapping[:lmcache_cached_tokens],
-                    )
-                else:
-                    layerwise_retriever = self.lmcache_engine.retrieve_layer(
-                        tokens[:lmcache_cached_tokens],
-                        token_mask[:lmcache_cached_tokens],
-                        kvcaches=kvcaches,
-                        slot_mapping=slot_mapping[:lmcache_cached_tokens],
-                        sync=sync,
-                    )
-                    # NOTE: retrieve for two layers at the first layer
-                    next(layerwise_retriever)
-                    next(layerwise_retriever)
-                    self.layerwise_retrievers.append(layerwise_retriever)
-            else:
-                ret_token_mask = self.lmcache_engine.retrieve(
+        tokens = request.token_ids
+        # TODO: have a pre-allocated buffer to hold the slot_mappings
+        slot_mapping = request.slot_mapping.cuda()
+        assert len(tokens) == len(slot_mapping)
+
+        self._stats_monitor.update_interval_vllm_hit_tokens(
+            request.load_spec.vllm_cached_tokens
+        )
+        token_mask = torch.ones(len(tokens), dtype=torch.bool)
+        masked_token_count = (
+            request.load_spec.vllm_cached_tokens
+            // self._lmcache_chunk_size
+            * self._lmcache_chunk_size
+        )
+        token_mask[:masked_token_count] = False
+
+        lmcache_cached_tokens = request.load_spec.lmcache_cached_tokens
+        if self.use_layerwise:
+            sync = is_last
+            # NOTE(Jiayi): Perform blending before layerwise prefix caching
+            if self.enable_blending:
+                # TODO(Jiayi): Need to make prefix caching and blending compatible
+                self.blender.blend(
                     tokens[:lmcache_cached_tokens],
                     token_mask[:lmcache_cached_tokens],
                     kvcaches=kvcaches,
                     slot_mapping=slot_mapping[:lmcache_cached_tokens],
-                    request_configs=request.request_configs,
-                    req_id=request.req_id,
                 )
+            else:
+                layerwise_retriever = self.lmcache_engine.retrieve_layer(
+                    tokens[:lmcache_cached_tokens],
+                    token_mask[:lmcache_cached_tokens],
+                    kvcaches=kvcaches,
+                    slot_mapping=slot_mapping[:lmcache_cached_tokens],
+                    sync=sync,
+                )
+                # NOTE: retrieve for two layers at the first layer
+                next(layerwise_retriever)
+                next(layerwise_retriever)
+                self.layerwise_retrievers.append(layerwise_retriever)
+        else:
+            ret_token_mask = self.lmcache_engine.retrieve(
+                tokens[:lmcache_cached_tokens],
+                token_mask[:lmcache_cached_tokens],
+                kvcaches=kvcaches,
+                slot_mapping=slot_mapping[:lmcache_cached_tokens],
+                request_configs=request.request_configs,
+                req_id=request.req_id,
+            )
 
-                # Check the result
-                num_retrieved_tokens = ret_token_mask.sum().item()
-                num_expected_tokens = (
-                    lmcache_cached_tokens - request.load_spec.vllm_cached_tokens
+            # Check the result
+            num_retrieved_tokens = ret_token_mask.sum().item()
+            num_expected_tokens = (
+                lmcache_cached_tokens - request.load_spec.vllm_cached_tokens
+            )
+            if num_retrieved_tokens < num_expected_tokens:
+                logger.error(
+                    "The number of retrieved tokens is less than the "
+                    "expected number of tokens! This should not happen!"
                 )
-                if num_retrieved_tokens < num_expected_tokens:
-                    logger.error(
-                        "The number of retrieved tokens is less than the "
-                        "expected number of tokens! This should not happen!"
-                    )
-                    logger.error(
-                        "Num retrieved tokens: %d, num expected tokens: %d",
-                        num_retrieved_tokens,
-                        num_expected_tokens,
-                    )
+                logger.error(
+                    "Num retrieved tokens: %d, num expected tokens: %d",
+                    num_retrieved_tokens,
+                    num_expected_tokens,
+                )
+            
+        # Liang: 将执行完成的req添加到finished_recving
+        # TODO: 修改成kvcodec的async版本
+        if self.config.remote_serde == "kvcodec" or self.config.remote_serde == "cachegen":
+            self.finished_recving.add(request.req_id)
+            logger.info(f"Liang: Added request {request.req_id} to finished_recving")
+        else:
+            pass
 
     @_lmcache_nvtx_annotate
     def wait_for_layer_load(self, layer_name: str) -> None:
@@ -1115,7 +1157,11 @@ class LMCacheConnectorV1Impl:
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
-        return None, None
+        # Liang: 添加finished_recving for async执行
+        if self.config.remote_serde == "kvcodec" or self.config.remote_serde == "cachegen":
+            return None, self.finished_recving
+        else:
+            return None, None
 
     ###################
     # Scheduler side APIs
@@ -1297,6 +1343,9 @@ class LMCacheConnectorV1Impl:
             self._unfinished_requests.pop(finished_req_id, None)
 
         for request in scheduler_output.scheduled_new_reqs:
+            # Liang: 避免重复track
+            if request.req_id in self._request_trackers:
+                continue
             # Right now, we only load KV for new requests
             load_spec = self.load_specs.pop(request.req_id, None)
             num_tokens_to_compute = (
@@ -1376,6 +1425,45 @@ class LMCacheConnectorV1Impl:
                 self._block_size,
                 self._lmcache_chunk_size,
                 load_spec=None,
+                discard_partial_chunks=self._discard_partial_chunks,
+                save_decode_cache=self._save_decode_cache,
+            )
+            if req_meta is not None:
+                meta.add_request(req_meta)
+
+
+        # Liang: 添加scheduled_remote_kv_reqs到meta
+        for request in scheduler_output.scheduled_remote_kv_reqs:
+            # Right now, we only load KV for new requests
+            load_spec = self.load_specs.pop(request.req_id, None)
+            num_tokens_to_compute = (
+                request.num_computed_tokens
+                + request.num_new_tokens
+            )
+            lmcache_cached_tokens = 0
+            if load_spec is not None:
+                lmcache_cached_tokens = load_spec.lmcache_cached_tokens
+            request_priority = self._requests_priority.pop(request.req_id, 0)
+
+            skip_save = force_skip_save or (
+                self.config.priority_limit is not None
+                and request_priority > self.config.priority_limit
+            )
+
+            request_tracker = RequestTracker.from_new_request(
+                self.config,
+                request,
+                num_tokens_to_compute,
+                lmcache_cached_tokens,
+                skip_save,
+            )
+            self._request_trackers[request.req_id] = request_tracker
+
+            req_meta = ReqMeta.from_request_tracker(
+                request_tracker,
+                self._block_size,
+                self._lmcache_chunk_size,
+                load_spec=load_spec,
                 discard_partial_chunks=self._discard_partial_chunks,
                 save_decode_cache=self._save_decode_cache,
             )

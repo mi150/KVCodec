@@ -115,8 +115,6 @@ class KVConnectorModelRunnerMixin:
         finally:
             if wait_for_save:
                 kv_connector.wait_for_save()
-
             output.finished_sending, output.finished_recving = (
                 kv_connector.get_finished(scheduler_output.finished_req_ids))
-
             kv_connector.clear_connector_metadata()

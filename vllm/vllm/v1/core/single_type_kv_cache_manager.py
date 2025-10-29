@@ -12,7 +12,9 @@ from vllm.v1.kv_cache_interface import (ChunkedLocalAttentionSpec,
                                         KVCacheSpec, MambaSpec,
                                         SlidingWindowSpec)
 from vllm.v1.request import Request
+from vllm.logger import init_logger
 
+logger = init_logger(__name__)
 
 class SingleTypeKVCacheManager(ABC):
     """

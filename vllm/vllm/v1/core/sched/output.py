@@ -35,12 +35,15 @@ class NewRequestData:
     block_ids: tuple[list[int], ...]
     num_computed_tokens: int
     lora_request: Optional[LoRARequest]
+    # Liang: 添加num_new_tokens用于异步传输
+    num_new_tokens: int
 
     @classmethod
     def from_request(
         cls,
         request: Request,
         block_ids: tuple[list[int], ...],
+        num_new_tokens: int=0, # Liang: 添加num_new_tokens用于异步传输
     ) -> NewRequestData:
         return cls(
             req_id=request.request_id,
@@ -53,6 +56,7 @@ class NewRequestData:
             block_ids=block_ids,
             num_computed_tokens=request.num_computed_tokens,
             lora_request=request.lora_request,
+            num_new_tokens=num_new_tokens,
         )
 
     def __repr__(self):
@@ -160,3 +164,5 @@ class SchedulerOutput:
 
     # KV Cache Connector metadata.
     kv_connector_metadata: Optional[KVConnectorMetadata] = None
+    # Liang: 添加scheduled_remote_kv_reqs用于异步传输
+    scheduled_remote_kv_reqs: list[NewRequestData] = None

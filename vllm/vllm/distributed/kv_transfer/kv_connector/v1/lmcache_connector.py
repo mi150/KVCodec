@@ -132,13 +132,9 @@ class LMCacheConnectorV1(KVConnectorBase_V1):
             the number of tokens that can be loaded from the 
             external KV cache beyond what is already computed.
         """
-        # Liang: 判断是否需要异步执行，if remote_serde == "kvcodec"，则需要异步执行
-        if self.remote_serde == "kvcodec":
-            return self._lmcache_engine.get_num_new_matched_tokens(
-                request, num_computed_tokens), True
-        else:
-            return self._lmcache_engine.get_num_new_matched_tokens(
-                request, num_computed_tokens), False
+        # Liang: 这里依旧保持False，然后在start_load_kv中异步执行，否则调度器逻辑需要大改
+        return self._lmcache_engine.get_num_new_matched_tokens(
+            request, num_computed_tokens), False
 
     def update_state_after_alloc(self, request: "Request",
                                  blocks: "KVCacheBlocks",

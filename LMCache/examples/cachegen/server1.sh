@@ -1,5 +1,5 @@
 export LMCACHE_CONFIG_FILE=example.yaml
-export CUDA_VISIBLE_DEVICES=6
+export CUDA_VISIBLE_DEVICES=1
 export PYTHONHASHSEED=0
 vllm serve LargeWorldModel/LWM-Text-Chat-1M \
     --port 8071 \
