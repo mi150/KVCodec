@@ -36,6 +36,7 @@ from lmcache.v1.memory_management import (
 )
 from lmcache.v1.storage_backend.naive_serde.kvcodec_basics import KVCodecConfig
 from lmcache.v1.storage_backend.naive_serde.serde import Deserializer
+import lmcache.c_ops as c_ops
 
 logger = init_logger(__name__)
 
@@ -72,36 +73,108 @@ class KVCodecDeserializer(Deserializer):
             ).cuda()
         return self.output_buffer[:ntokens, :]
 
+    def _deserialize_videos_with_metadata(self, serialized_bytes: bytes):
+        """
+        从序列化的 bytes 中提取视频列表和 tensor shape
+        
+        返回: (videos_bytes: list, tensor_shape: tuple)
+        """
+        import struct
+        
+        # 首先读取 num_videos (4 bytes)
+        num_videos = struct.unpack_from('i', serialized_bytes, 0)[0]
+        
+        # 计算头部大小: num_videos(4) + shape(20) + video_lengths(num_videos*4)
+        header_size = 4 + 20 + num_videos * 4
+        
+        # 解包整个头部
+        header_format = f"i{'i' * 5}{'i' * num_videos}"
+        header_data = struct.unpack_from(header_format, serialized_bytes, 0)
+        
+        # 提取数据
+        num_videos = header_data[0]
+        tensor_shape = tuple(header_data[1:6])  # 5个shape维度
+        video_lengths = header_data[6:]  # 剩余的是视频长度
+        
+        # logger.info(f"Deserializing: num_videos={num_videos}, shape={tensor_shape}, "
+        #            f"video_lengths={video_lengths}")
+        
+        # 从数据部分提取各个视频
+        videos_bytes = []
+        offset = header_size
+        for length in video_lengths:
+            video_data = serialized_bytes[offset:offset+length]
+            videos_bytes.append(video_data)
+            offset += length
+        
+        # logger.info(f"Deserialized {len(videos_bytes)} videos successfully")
+        
+        return videos_bytes, tensor_shape
+    
     # TODO(Jiayi): A lot of memory copies can be avoided in this function.
     @_lmcache_nvtx_annotate
-    def deserialize(self, buffer_memory_obj: BytesBufferMemoryObj, kwargs) -> MemoryObj:
-        gpu_id = kwargs.get("gpu_id", 0)
-        # 从 BytesBufferMemoryObj 获取 bytes 数据
-        video_bytes = buffer_memory_obj.raw_data
-        # 将 bytes 写入临时 MP4 文件
-        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as temp_video:
-            temp_video_path = temp_video.name
-            temp_video.write(video_bytes)
-        # TODO:获取各种参数
-        num_layers, _, num_tokens, num_heads, head_size = buffer_memory_obj.kwargs["tensor_config"]
-        self.output_buffer = torch.zeros(
-                (num_tokens, 2 * num_layers *  num_heads * head_size), dtype=torch.float16
-            ).to(f"cuda:{gpu_id}")
+    def deserialize(self, buffer_memory_obj: BytesBufferMemoryObj) -> MemoryObj:
+        gpu_id = 0
         try:
-            # 使用 decode_video_to_tensors 解码视频到 tensor
-            # 该函数会直接将解码结果写入 kv_cache
-            # TODO(junlong): 现在是一个新的tensor，好像不需要传入vllm的kv tensor，需要修改decode函数
-            self.decode_video_to_tensors(
-                video_file=temp_video_path,
-                kv_cache=self.output_buffer,
-                block_id_table=torch.arange(num_layers, device=f"cuda:{gpu_id}"),
-                st=0,
-                end=num_layers,
-                block_size=self.chunk_size,
-                seq_len=num_tokens,
-                gpu_id=gpu_id
-            )
+            # 从 BytesBufferMemoryObj 获取序列化的 bytes 数据
+            serialized_data = buffer_memory_obj.raw_data
             
+            # 反序列化得到视频列表和 tensor shape
+            videos_bytes, tensor_shape = self._deserialize_videos_with_metadata(serialized_data)
+            
+            # 从 tensor_shape 获取各种参数
+            # tensor_config is [2, num_layers, num_tokens, num_heads, head_size]
+            _, num_layers, num_tokens, num_heads, head_size = tensor_shape
+            # logger.info(f"DEBUG: num_layers, num_tokens, num_heads, head_size={num_tokens},{num_layers},{num_heads},{head_size}")
+            
+            self.output_buffer = torch.zeros(
+                    (num_layers, 2, num_tokens, num_heads, head_size), dtype=torch.float16
+                ).to(f"cuda:{gpu_id}")
+            
+            # 使用反序列化得到的视频列表解码每个视频
+            video_idx = 0
+            for i in range(0, num_layers, 3):
+                st = i
+                end = min(i + 3, num_layers)  # 防止最后一组不满3个
+                
+                if video_idx >= len(videos_bytes):
+                    logger.error(f"Video index {video_idx} exceeds available videos {len(videos_bytes)}")
+                    break
+                
+                video_bytes = videos_bytes[video_idx]
+                video_idx += 1
+                
+                # logger.info(f"DEBUG: Processing video {video_idx}/{len(videos_bytes)}, "
+                #            f"size={len(video_bytes)} bytes, layers {st}-{end}")
+                
+                # 将 bytes 写入临时 MP4 文件
+                with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as temp_video:
+                    temp_video_path = temp_video.name
+                    temp_video.write(video_bytes)
+                # logger.info(f"DEBUG: temp_video_path={temp_video_path}")
+                # self.decode_video_to_tensors(
+                #     video_file=temp_video_path,
+                #     kv_cache=self.output_buffer,
+                #     block_id_table=torch.arange(st, end, device=f"cuda:{gpu_id}"),
+                #     st=st,
+                #     end=end,
+                #     block_size=self.chunk_size,
+                #     seq_len=num_tokens,
+                #     gpu_id=gpu_id
+                # )
+                # Jinghan: 使用C++实现解码，直接将解码结果写入 self.output_buffer 对应列区间
+                c_ops.decode_video_to_tensors_cpp(
+                    temp_video_path,
+                    self.output_buffer,
+                    int(st),
+                    int(end),
+                    int(num_tokens),
+                    int(gpu_id),
+                    int(32),
+                    int(128),
+                )
+            # logger.info(f"DEBUG: self.output_buffer.shape={self.output_buffer.shape}")
+            # logger.info(f"DEBUG: self.output_buffer.shape={self.output_buffer.shape}, dtype={self.output_buffer.dtype}, numel={self.output_buffer.numel()}, element_size={self.output_buffer.element_size()}")
             memory_obj = TensorMemoryObj(
                 raw_data=self.output_buffer,
                 metadata=MemoryObjMetadata(
@@ -114,9 +187,14 @@ class KVCodecDeserializer(Deserializer):
                 ),
                 parent_allocator=None,
             )
-            
             return memory_obj
-            
+        except Exception as e:
+            import traceback
+            error_traceback = traceback.format_exc()
+            logger.error(f"Error in deserialize: {type(e).__name__}: {e}\n"
+                        f"Full traceback:\n{error_traceback}")
+            raise e
+
         finally:
             # 清理临时文件
             if os.path.exists(temp_video_path):
@@ -200,50 +278,52 @@ class KVCodecDeserializer(Deserializer):
         # return []
         Gst.init(None)
         device = torch.device(f"cuda:{gpu_id}")
-        token_len = self.GetInputTokenLengthFromVideoFile(video_file)
-        headnum,headdim = kv_cache[0][0, 0, 0, :, :].shape[-2],kv_cache[0][0, 0, 0, :, :].shape[-1]
+        token_len = self.chunk_size
+        # logger.info(f"DEBUG: kv_cache shape={kv_cache.shape}")
+        headnum,headdim = kv_cache.shape[-2],kv_cache.shape[-1]
         frame_counter = {"count": 0}
 
         def on_frame_probed(pad, info):
             buf = info.get_buffer()
             caps = pad.get_current_caps()
-            tensor = buffer_to_image_tensor(buf, caps)
+            tensor = buffer_to_image_tensor(buf, caps)  # [n_layers_in_batch, seq_len, 2*headnum, headdim]
 
-            tensor,idxs_tensor = self.reverse_one_frame(tensor,frame_counter["count"],token_len,headnum*2,headdim)#这里headnum*2是因为k的headnum和v的headnum
-            tensor  = tensor.reshape(tensor.shape[0],tensor.shape[1],headnum*2,headdim) #前16层为k 后16层为v
-            nonlocal end 
-            end = min(end,headnum)#避免超越层数
-            for i in range(st, end):#层号例如012 345 678 
+            tensor, idxs_tensor = self.reverse_one_frame(
+                tensor,
+                frame_counter["count"],
+                token_len,
+                headnum * 2,   # 因为k和v拼在一起
+                headdim
+            )
 
-                # 直接使用GPU tensor，避免CPU到GPU传输
-                js = torch.clamp(idxs_tensor, max=seq_len-1)  # 确保索引不超过seq_len-1
-                                # 获取kv_cache的数据类型并转换tensor
-                
-                # 缓存block_id_table到GPU，避免重复转换
-                if not hasattr(on_frame_probed, 'block_id_table_gpu'):
-                    on_frame_probed.block_id_table_gpu = torch.tensor(block_id_table, device=tensor.device, dtype=torch.long)
-                
-                # 计算块索引，并确保不越界
-                block_indices = js // block_size
-                # 限制块索引在有效范围内  
-                max_block_idx = len(block_id_table) - 1
-                block_indices = torch.clamp(block_indices, min=0, max=max_block_idx)
-                block_numbers = on_frame_probed.block_id_table_gpu[block_indices]
-                block_offsets = js % block_size
+            # 将 uint8 类型的 tensor 转换为 float16
+            tensor = tensor.to(torch.float16)
+            
+            tensor = tensor.reshape(tensor.shape[0], tensor.shape[1], headnum * 2, headdim)
 
-                kv_dtype = kv_cache[i].dtype
-                tensor = tensor.to(dtype=kv_dtype)
+            # 处理层范围，防止越界
+            # nonlocal end
+            # end = min(end, num_layers)
+            # num_current_layers = end - st
 
-                # 批量写入 K 和 V
-                # k 部分
-                kv_cache[i][0, block_numbers, block_offsets, :, :] = tensor[i % 3, :, :headnum, :]
-                # v 部分
-                kv_cache[i][1, block_numbers, block_offsets, :, :] = tensor[i % 3, :, headnum:, :]
+            js = torch.clamp(idxs_tensor, max=seq_len - 1)  # 确保不越界
 
-            if tensor is not None:
-                frame_counter["count"] += 1
+            # 遍历当前 batch 的每层
+            for local_i, layer_idx in enumerate(range(st, end)):  
+                # 取当前层 tensor，形状 [seq_len, 2*headnum, headdim]
+                cur_layer_tensor = tensor[local_i]  # [seq_len, 2*headnum, headdim]
 
+                # 将 tensor reshape 成 [2, seq_len, headnum, headdim] 并写入 output_buffer
+                # output_buffer 的形状是 [num_layers, 2, num_tokens, num_heads, head_size]
+                cur_layer_tensor_reshaped = cur_layer_tensor.reshape(
+                    2, cur_layer_tensor.shape[0], headnum, headdim
+                )
+                # 使用 copy_ 方法避免推理模式下的原地更新限制
+                self.output_buffer[layer_idx, :, js, :, :].copy_(cur_layer_tensor_reshaped)
+
+            frame_counter["count"] += 1
             return Gst.PadProbeReturn.OK
+
         
         def buffer_to_image_tensor(buf, caps):
             # 避免环路引用

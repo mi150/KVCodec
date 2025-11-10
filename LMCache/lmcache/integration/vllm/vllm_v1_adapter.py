@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from dataclasses import dataclass, field
+from re import L
 from typing import TYPE_CHECKING, Any, Generator, Optional, Union
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -304,9 +305,10 @@ class ReqMeta:
         # Check if request_configs has lmcache.skip_save set to True
         request_skip = (tracker.request_configs or {}).get("lmcache.skip_save", False)
 
+        # Liang: 修改skip_save的判断条件，移除num_saved_tokens > 0 and input_token_len < chunk_boundary的情况
         skip_save = tracker.disagg_spec is None and (
             tracker.skip_save
-            or (tracker.num_saved_tokens > 0 and input_token_len < chunk_boundary)
+            # or (tracker.num_saved_tokens > 0 and input_token_len < chunk_boundary)
             or (tracker.is_decode_phase and not save_decode_cache)
             or request_skip
         )
@@ -1352,6 +1354,7 @@ class LMCacheConnectorV1Impl:
                 request.num_computed_tokens
                 + scheduler_output.num_scheduled_tokens[request.req_id]
             )
+            logger.info(f"DEBUG: request.num_computed_tokens: {request.num_computed_tokens}, request.num_new_tokens: {request.num_new_tokens}")
             lmcache_cached_tokens = 0
             if load_spec is not None:
                 lmcache_cached_tokens = load_spec.lmcache_cached_tokens

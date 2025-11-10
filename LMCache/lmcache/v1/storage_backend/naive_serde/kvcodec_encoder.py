@@ -60,17 +60,62 @@ class KVCodecSerializer(Serializer):
         tensor = memory_obj.tensor.cuda()
 
         # tensor is [2, num_layers, num_tokens, hidden_size]
-        tensor = tensor.view(*tensor.shape[:-1], self.kv_shape[-2], self.kv_shape[-1])
-        tensor = tensor.permute([1, 0, 2, 3, 4])
-
-        # Create a temporary file with .mp4 extension
-        temp_dir = tempfile.gettempdir()
-        random_filename = f"kvcodec_output_{uuid.uuid4().hex}.mp4"
-        output_video_path = os.path.join(temp_dir, random_filename)
-        tensor = self.encode_function(tensor, output_video_path)
-        video_bytes = self.compress_tensor_to_h265_lossless(tensor, output_video_path, self.kv_shape[-2])
         
-        return BytesBufferMemoryObj(video_bytes, tensor_config=tensor.shape)
+        videos_bytes = self.encode_function(tensor)
+        tensor = tensor.view(*tensor.shape[:-1], self.kv_shape[-2], self.kv_shape[-1])
+        # 调试：打印 tensor shape
+        logger.info(f"DEBUG ENCODER: tensor.shape = {tensor.shape}")
+        logger.info(f"DEBUG ENCODER: num_videos = {len(videos_bytes)}")
+        
+        # 序列化：创建包含元数据和数据的字节流
+        serialized_bytes = self._serialize_videos_with_metadata(videos_bytes, tensor.shape)
+        
+        result = BytesBufferMemoryObj(serialized_bytes)
+        logger.info(f"DEBUG ENCODER: Created BytesBufferMemoryObj with {len(videos_bytes)} videos")
+        
+        return result
+    
+    def _serialize_videos_with_metadata(self, videos_bytes: list, tensor_shape: torch.Size) -> bytes:
+        """
+        将视频 bytes 列表和 tensor shape 序列化为单个 bytes 对象
+        
+        格式:
+        [Header]
+        - num_videos (4 bytes)
+        - shape[0:5] (5*4=20 bytes)
+        - video_lengths[num_videos] (num_videos*4 bytes)
+        [Data]
+        - video_0_bytes
+        - video_1_bytes
+        - ...
+        """
+        import struct
+        
+        num_videos = len(videos_bytes)
+        
+        # 构建头部：num_videos + shape (5个int) + 每个视频的长度
+        header_format = f"i{'i' * 5}{'i' * num_videos}"  # num_videos + 5 shape dims + num_videos lengths
+        video_lengths = [len(vb) for vb in videos_bytes]
+        
+        header_data = struct.pack(
+            header_format,
+            num_videos,
+            tensor_shape[0],
+            tensor_shape[1], 
+            tensor_shape[2],
+            tensor_shape[3],
+            tensor_shape[4],
+            *video_lengths
+        )
+        
+        # 拼接头部和所有视频数据
+        all_data = [header_data] + videos_bytes
+        serialized_bytes = b''.join(all_data)
+        
+        logger.info(f"Serialized: num_videos={num_videos}, shape={tensor_shape}, "
+                   f"video_lengths={video_lengths}, total_size={len(serialized_bytes)} bytes")
+        
+        return serialized_bytes
 
     def compress_tensor_to_h265_lossless(self, tensor, output_video_path, layer, fps=32, qp=0):
         
@@ -83,45 +128,46 @@ class KVCodecSerializer(Serializer):
         num_frames, height, width, _ = tensor.shape
 
         print("tensor.shape",tensor.shape)
-        frames_np = tensor.numpy().astype(np.uint8)
+        frames_np = tensor.cpu().numpy().astype(np.uint8)
 
+        # 将所有帧数据准备好
+        all_frames_bytes = b''.join([frame.tobytes() for frame in frames_np])
     
-        with open(os.devnull, "wb") as devnull:
-            process = subprocess.Popen(
-                [
-                    'ffmpeg',
-                    '-y',  # 覆盖输出文件
-                    '-f', 'rawvideo',  # 指定输入格式为原始视频
-                    '-vcodec', 'rawvideo',  # 输入编解码器
-                    '-pix_fmt', 'rgb24',  # 输入像素格式
-                    '-s', f'{width}x{height}',  # 帧大小
-                    '-r', str(fps),  # 帧率
-                    '-i', 'pipe:0',  # 从标准输入读取数据
-                    '-an',  # 无音频
-                    '-c:v', 'libx265',  # 输出编解码器使用硬件加速的 HEVC 编码器
-                    "-x265-params",
-                    "lossless=1",  # 使用无损压缩
-
-                    output_video_path
-                ],
-                stdin=subprocess.PIPE,
-                stdout=devnull,
-                stderr=subprocess.STDOUT,
-            )
-            # stdout_data, stderr_data = process.communicate()
-            # print(stdout_data.decode())  # 输出 ffmpeg 的标准输出
-
-            for frame in frames_np:
-                process.stdin.write(frame.tobytes())
-            process.stdin.close()
-            process.wait()
+        # 使用 communicate 方法一次性传输数据，并捕获错误信息
+        process = subprocess.Popen(
+            [
+                'ffmpeg',
+                '-y',  # 覆盖输出文件
+                '-f', 'rawvideo',  # 指定输入格式为原始视频
+                '-vcodec', 'rawvideo',  # 输入编解码器
+                '-pix_fmt', 'rgb24',  # 输入像素格式
+                '-s', f'{width}x{height}',  # 帧大小
+                '-r', str(fps),  # 帧率
+                '-i', 'pipe:0',  # 从标准输入读取数据
+                '-an',  # 无音频
+                '-c:v', 'libx265',  # 输出编解码器使用硬件加速的 HEVC 编码器
+                "-x265-params",
+                "lossless=1",  # 使用无损压缩
+                output_video_path
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        
+        # 使用 communicate 一次性传输所有数据
+        stdout_data, stderr_data = process.communicate(input=all_frames_bytes)
+        
+        if process.returncode != 0:
+            error_msg = stderr_data.decode('utf-8', errors='ignore')
+            raise RuntimeError(f"FFmpeg 编码失败 (返回码: {process.returncode}):\n{error_msg}")
         print(f"视频压缩完成，压缩后的视频保存为 {output_video_path}")
         # Read the encoded mp4 file and convert to bytes
         with open(output_video_path, 'rb') as f:
             video_bytes = f.read()
         return video_bytes
 
-    def encode_function(self, tensor: torch.Tensor, output_video_path: str):
+    def encode_function(self, tensor: torch.Tensor):
         """
         Given the path to the original key value cache, encode the KV cache
         Fields:
@@ -131,15 +177,23 @@ class KVCodecSerializer(Serializer):
         - output_path: the path to the output file
         """
         # tensor is [2, num_layers, num_tokens, hidden_size]
+        videos_bytes = list()
+        # Create a temporary file with .mp4 extension
+        temp_dir = tempfile.gettempdir()
+        random_filename = f"kvcodec_output_{uuid.uuid4().hex}.mp4"
+        output_video_path = os.path.join(temp_dir, random_filename)
         tensor = tensor.permute(0, 2, 1, 3)
+        # tensor is [2, num_tokens, num_layers, hidden_size]
         encode_h264_k = tensor[0, :, :, :]
         encode_h264_v = tensor[1, :, :, :]
+        # encode_h264_k is [num_tokens, num_layers, hidden_size]
         for i in range((encode_h264_k.shape[1] + 2) // 3):
             print(encode_h264_k.shape)
             test_k = self.reshape(encode_h264_k[:,i*3:(i+1)*3,:], tensor.shape[-1]//128)
             test_v = self.reshape(encode_h264_v[:,i*3:(i+1)*3,:], tensor.shape[-1]//128)
             test_kv = torch.cat((test_k, test_v), dim=0)
-        return test_kv
+            videos_bytes.append(self.compress_tensor_to_h265_lossless(test_kv, output_video_path, tensor.shape[-2]))
+        return videos_bytes
     
     def reshape(self, tensor,head_num):
         tensor = tensor.permute(1,0,2)

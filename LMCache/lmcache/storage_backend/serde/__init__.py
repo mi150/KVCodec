@@ -28,6 +28,8 @@ from lmcache.storage_backend.serde.torch_serde import (
     TorchDeserializer,
     TorchSerializer,
 )
+from lmcache.v1.storage_backend.naive_serde.kvcodec_encoder import KVCodecSerializer
+from lmcache.v1.storage_backend.naive_serde.kvcodec_decoder import KVCodecDeserializer
 
 
 def CreateSerde(
@@ -47,6 +49,10 @@ def CreateSerde(
             CacheGenSerializer(config, metadata),
             CacheGenDeserializer(config, metadata, metadata.kv_dtype),
         )
+    # Liang: add kvcodec support
+    elif serde_type == "kvcodec":
+        s, d = KVCodecSerializer(config, metadata), KVCodecDeserializer(config, metadata)
+        # s, d = CacheGenSerializer(config, metadata), CacheGenDeserializer(config, metadata, metadata.kv_dtype)
     elif serde_type == "fast":
         s, d = FastSerializer(), FastDeserializer(metadata.kv_dtype)
     else:

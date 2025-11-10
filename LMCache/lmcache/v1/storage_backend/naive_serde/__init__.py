@@ -38,7 +38,15 @@ def CreateSerde(
             CacheGenDeserializer(config, metadata),
         )
     elif serde_type == "kvcodec":
-        s, d = KVCodecSerializer(), KVCodecDeserializer()
+        # Liang: add kvcodec support
+        s, d = (
+            KVCodecSerializer(config, metadata),
+            KVCodecDeserializer(config, metadata),
+        )
+        # s, d = (
+        #     CacheGenSerializer(config, metadata),
+        #     CacheGenDeserializer(config, metadata),
+        # )
     else:
         raise ValueError(f"Invalid type: {serde_type}")
 

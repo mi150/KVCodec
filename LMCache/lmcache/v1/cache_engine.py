@@ -857,7 +857,8 @@ class LMCacheEngine:
         location: str,
         event_id: str,
     ) -> int:
-        if method not in ["cachegen"]:
+        # Liang: add kvcodec support
+        if method not in ["cachegen", "kvcodec"]:
             logger.warning(f"Unsupported compression method: {method}.")
             return 0
 
@@ -912,7 +913,8 @@ class LMCacheEngine:
         location: str,
         event_id: str,
     ) -> int:
-        if method not in ["cachegen"]:
+        # Liang: add kvcodec support
+        if method not in ["cachegen", "kvcodec"]:
             logger.warning(f"Unsupported decompression method: {method}.")
             return 0
 

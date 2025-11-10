@@ -353,14 +353,25 @@ class Scheduler(SchedulerInterface):
                     if is_ready:
                         request.status = RequestStatus.WAITING
                         if self.remote_serde in ("kvcodec", "cachegen"):
+                            # Liang: 重新计算 num_new_tokens 以确保正确
+                            num_new_tokens_for_remote = min(
+                                request.num_tokens - request.num_computed_tokens,
+                                token_budget
+                            )
+                            if num_new_tokens_for_remote <= 0:
+                                # 如果没有新的 token 需要处理，说明已经完成了 prefill
+                                # 应该进入 decode 阶段，分配 1 个 token
+                                num_new_tokens_for_remote = 1
+                            
                             request.status = RequestStatus.RUNNING
                             scheduled_new_reqs.append(request)
                             self.waiting.pop_request()
                             self.running.append(request)
-                            num_scheduled_tokens[request.request_id] = request.num_new_tokens
+                            num_scheduled_tokens[request.request_id] = num_new_tokens_for_remote
                             # Liang: 需要获取，因为局部变量
                             req_to_new_blocks[request.request_id] = (
                                 self.kv_cache_manager.get_blocks(request.request_id))
+                            token_budget -= num_new_tokens_for_remote
                             continue
                     else:
                         logger.debug(
@@ -1288,6 +1299,7 @@ class Scheduler(SchedulerInterface):
             return False
 
         # Now that the blocks are ready, actually cache them.
+        logger.info(f"DEBUG: request.num_computed_tokens={request.num_computed_tokens}")
         (block_ids, ) = self.kv_cache_manager.get_block_ids(request.request_id)
         num_computed_tokens = len(block_ids) * self.block_size
         # Handle the case where num request tokens less than one block.
@@ -1299,7 +1311,7 @@ class Scheduler(SchedulerInterface):
 
         # Update the request state for scheduling.
         request.num_computed_tokens = num_computed_tokens
-
+        logger.info(f"DEBUG: request.num_computed_tokens={request.num_computed_tokens} in _update_waiting_for_remote_kv, {len(block_ids)}, {self.block_size}")
         # Return that we are ready.
         self.finished_recving_kv_req_ids.remove(request.request_id)
         return True
