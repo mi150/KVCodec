@@ -3,6 +3,8 @@
 from pathlib import Path
 import os
 import sys
+import shlex
+import subprocess
 
 # Third Party
 from setuptools import find_packages, setup
@@ -80,17 +82,47 @@ def cuda_extension() -> tuple[list, dict]:
         "csrc/pos_kernels.cu",
         "csrc/mem_alloc.cpp",
         "csrc/utils.cpp",
+        "csrc/gst_decode.cpp",
     ]
+
+    # Jinghan: Collect GStreamer compile and link flags via pkg-config (best-effort)
+    def pkgcfg(args: list[str]) -> list[str]:
+        try:
+            out = subprocess.check_output(["pkg-config", *args, "gstreamer-1.0", "gstreamer-video-1.0"])  # nosec B603
+            return out.decode().strip().split()
+        except Exception:
+            return []
+
+    gst_cflags = pkgcfg(["--cflags"])  # e.g. ['-I/usr/include/gstreamer-1.0', ...]
+    gst_libs = pkgcfg(["--libs"])      # e.g. ['-lgstreamer-1.0', '-lgstvideo-1.0', ...]
+
+    # DeepStream headers and libs (can be overridden by env)
+    deepstream_inc = os.environ.get("DEEPSTREAM_INC", "/opt/nvidia/deepstream/deepstream-7.1/sources/includes")
+    deepstream_lib = os.environ.get("DEEPSTREAM_LIB", "/opt/nvidia/deepstream/deepstream-7.1/lib")
     ext_modules = [
         cpp_extension.CUDAExtension(
             "lmcache.c_ops",
             sources=cuda_sources,
+            include_dirs=[deepstream_inc],
+            library_dirs=[deepstream_lib],
+            libraries=["nvbufsurface"],
             extra_compile_args={
-                "cxx": [flag_cxx_abi],
-                "nvcc": [flag_cxx_abi],
+                "cxx": [flag_cxx_abi, "-O3", "-DNDEBUG", *gst_cflags],
+                "nvcc": [flag_cxx_abi, "-O3", "-DNDEBUG"],
             },
+            extra_link_args=gst_libs,
         ),
     ]
+    # ext_modules = [
+    #     cpp_extension.CUDAExtension(
+    #         "lmcache.c_ops",
+    #         sources=cuda_sources,
+    #         extra_compile_args={
+    #             "cxx": [flag_cxx_abi],
+    #             "nvcc": [flag_cxx_abi],
+    #         },
+    #     ),
+    # ]
     cmdclass = {"build_ext": cpp_extension.BuildExtension}
     return ext_modules, cmdclass
 

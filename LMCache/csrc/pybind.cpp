@@ -11,6 +11,13 @@
 
 namespace py = pybind11;
 
+// Jinghan: forward declaration
+void decode_video_to_tensors_cpp(const std::string& video_file,
+                                 at::Tensor output_buffer,
+                                 int st, int end,
+                                 int seq_len, int gpu_id,
+                                 int headnum, int headdim);
+
 PYBIND11_MODULE(c_ops, m) {
   m.def("multi_layer_kv_transfer", &multi_layer_kv_transfer);
   m.def("multi_layer_kv_transfer_unilateral",
@@ -28,4 +35,5 @@ PYBIND11_MODULE(c_ops, m) {
   m.def("alloc_pinned_numa_ptr", &alloc_pinned_numa_ptr);
   m.def("free_pinned_numa_ptr", &free_pinned_numa_ptr);
   m.def("get_gpu_pci_bus_id", &get_gpu_pci_bus_id);
+  m.def("decode_video_to_tensors_cpp", &decode_video_to_tensors_cpp, py::call_guard<py::gil_scoped_release>()); //Jinghan
 }
