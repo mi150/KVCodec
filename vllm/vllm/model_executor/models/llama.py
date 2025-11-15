@@ -57,6 +57,58 @@ from .utils import (AutoWeightsLoader, PPMissingLayer, extract_layer_index,
                     make_empty_intermediate_tensors_factory, make_layers,
                     maybe_prefix)
 
+# Liang: 添加forward_context模块，用于layerwise pipeline inference
+from vllm.forward_context import (
+    get_signal_for_layer, 
+    get_request_id,
+    should_wait_for_deserialize
+)
+
+# Liang: 添加等待特定layer deserialize的接口
+def _wait_for_layer_deserialization(layer_idx: int, need_wait: bool) -> bool:
+    """Wait for a specific layer to be deserialized.
+    
+    Note: During torch.compile, this function returns True (ready) immediately to avoid
+    compilation errors. The actual waiting logic only executes at runtime.
+    
+    Args:
+        layer_idx: The layer index to wait for
+        need_wait: Whether the current batch needs to wait (pre-computed result from should_wait_for_deserialize)
+    
+    Returns:
+        True if the layer is ready, False otherwise
+    """
+    # During compilation, return True (layer ready) to avoid compilation errors
+    if torch.compiler.is_compiling():
+        return True
+    
+    import logging
+    logger = logging.getLogger(__name__)
+    
+    # Early return if we don't need to wait
+    if not need_wait:
+        # logger.info(f"[PIPELINE] Current batch does not need to wait for layer {layer_idx}")
+        return True
+    
+    # Get signal and request_id from global state
+    deserialize_signal = get_signal_for_layer()
+    request_id = get_request_id()
+    
+    # Double check (should_wait_for_deserialize already checked this, but be defensive)
+    if deserialize_signal is None or request_id is None:
+        logger.info(f"[PIPELINE] No deserialize signal or request id, skipping wait for layer {layer_idx}")
+        return True
+    
+    # This blocking call only executes in eager mode (not during compilation)
+    logger.info(f"[PIPELINE] Current batch contains request {request_id}, waiting for layer {layer_idx}")
+    is_ready = deserialize_signal.wait_layer_ready(
+        request_id, 
+        layer_idx, 
+        timeout=60.0
+    )
+    logger.info(f"[PIPELINE] Layer {layer_idx} wait result: is_ready={is_ready}")
+    return is_ready
+
 
 class LlamaMLP(nn.Module):
 
@@ -398,8 +450,17 @@ class LlamaModel(nn.Module):
             residual = intermediate_tensors["residual"]
 
         aux_hidden_states = []
+        
+        # Liang: 检查当前batch是否需要等待layer deserialize
+        need_wait = should_wait_for_deserialize()
+        
         for idx, layer in enumerate(
                 islice(self.layers, self.start_layer, self.end_layer)):
+            # Liang: 等待特定layer deserialize
+            # Signal and request_id are accessed via global state in forward_context module
+            layer_idx = self.start_layer + idx
+            _wait_for_layer_deserialization(layer_idx, need_wait)
+            
             if idx in self.aux_hidden_state_layers:
                 aux_hidden_states.append(hidden_states + residual)
             hidden_states, residual = layer(positions, hidden_states, residual)

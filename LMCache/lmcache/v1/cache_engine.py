@@ -14,7 +14,9 @@ from typing import (
 import asyncio
 import gc
 import multiprocessing
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Third Party
 import torch
@@ -157,6 +159,17 @@ class LMCacheEngine:
         self.force_store_wait = config.extra_config and config.extra_config.get(
             "force_store_wait", False
         )
+
+        # Liang: 添加KVCodec video decoding thread pool管理
+        # Get max_workers from config, default to 5
+        self.kvcodec_max_workers = config.extra_config.get(
+            "kvcodec_max_workers", 5
+        ) if config.extra_config else 5
+        self.kvcodec_thread_pool = ThreadPoolExecutor(
+            max_workers=self.kvcodec_max_workers,
+            thread_name_prefix="kvcodec_decoder"
+        )
+        logger.info(f"Created KVCodec thread pool with max_workers={self.kvcodec_max_workers}")
 
         gc.collect()
         if not config.py_enable_gc:
@@ -517,6 +530,289 @@ class LMCacheEngine:
             onload_time * 1000,
             tot_kv_size / onload_time / 1024**3 if onload_time > 0 else 0,
         )
+        return ret_mask
+
+    # TODO(Liang): 修改成动态调度，根据当前请求，动态调整worker数量
+    def _kvcodec_scheduler(self, num_videos: int) -> int:
+        """KVCodec decoding scheduler to determine how many workers to use.
+        
+        Args:
+            num_videos: Total number of videos to decode
+            
+        Returns:
+            Number of workers to use for this request
+        """
+        # Simple scheduling strategy: use min(num_videos, max_workers)
+        # This ensures we don't create more workers than needed
+        num_workers = min(num_videos, self.kvcodec_max_workers)
+        logger.debug(f"KVCodec scheduler: {num_videos} videos, using {num_workers} workers")
+        return num_workers
+
+    # Liang: add kvcodec support for async layerwise retrieval
+    @_lmcache_nvtx_annotate
+    @torch.inference_mode()
+    def retrieve_kvcodec(
+        self,
+        tokens: Union[torch.Tensor, list[int]],
+        mask: Optional[torch.Tensor] = None,
+        req_id: Optional[str] = None,
+        first_layer_callback: Optional[Callable[[str], None]] = None,
+        deserialize_signal: Optional[Any] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Asynchronously retrieve KV caches layer by layer with kvcodec.
+        
+        This function retrieves complete memory objects (all layers) using the
+        standard retrieve logic, then decodes and transfers them to GPU layer
+        by layer in a background thread. Returns immediately after starting
+        the background loading, and calls the callback after the first layer
+        is completed.
+        
+        :param torch.Tensor tokens: The tokens of the corresponding KV caches.
+        :param Optional[torch.Tensor] mask: The mask for the tokens.
+        :param Optional[str] req_id: The request ID for tracking.
+        :param Optional[Callable[[str], None]] first_layer_callback: Callback 
+            function to be called after the first layer is loaded, with req_id 
+            as parameter.
+        :param deserialize_signal: Optional signal manager for pipeline inference
+        :param **kwargs: Additional arguments for the storage backend and GPU connector.
+        :return: The boolean mask indicating which tokens are retrieved.
+        """
+        # Initialize and set deserialize_signal and request_id for pipeline inference
+        # These are managed as global state in forward_context module
+        from vllm.forward_context import set_signal_for_layer, set_request_id
+        
+        # Set the signal and request_id for this retrieval
+        set_signal_for_layer(deserialize_signal)
+        set_request_id(req_id)
+        logger.info(f"[PIPELINE] Setting signal for layer: {deserialize_signal}")
+        if deserialize_signal is not None and req_id is not None:
+            logger.info(f"[PIPELINE] Initialized pipeline signal for request {req_id}")
+        
+        t = time.perf_counter()
+        if mask is not None:
+            num_required_tokens = torch.sum(mask).item()
+        else:
+            num_required_tokens = len(tokens)
+        monitor_req_id = self.stats_monitor.on_retrieve_request(num_required_tokens)
+
+        ret_mask = torch.zeros(len(tokens), dtype=torch.bool, device="cpu")
+
+        # Step 1: Process tokens to get keys and locations
+        # We'll fetch data layer by layer in the background worker
+        block_mapping: dict[str, list[tuple[CacheEngineKey, int, int]]] = defaultdict(list)
+        
+        if not self._is_passive():
+            request_configs = kwargs.get("request_configs")
+            if request_configs is not None and len(request_configs) != 0:
+                assert isinstance(request_configs, dict)
+            
+            for start, end, key in self.token_database.process_tokens(
+                tokens=tokens,
+                mask=mask,
+                request_configs=request_configs,
+            ):
+                assert isinstance(key, CacheEngineKey)
+                
+                location = self.storage_manager.contains(key)
+                if location is None:
+                    break
+                
+                ret_mask[start:end] = True
+                block_mapping[location].append((key, start, end))
+
+        if len(block_mapping) == 0:
+            # No cache found
+            retrieved_tokens = torch.sum(ret_mask)
+            self.stats_monitor.on_retrieve_finished(monitor_req_id, retrieved_tokens)
+            logger.info(
+                f"Retrieved {retrieved_tokens} out of {num_required_tokens} "
+                f"tokens (no cache found)"
+            )
+            return ret_mask
+
+        # Step 2: Get deserializer to decode layers
+        # First Party
+        from lmcache.v1.storage_backend.naive_serde import CreateSerde
+        
+        assert self.config.remote_serde is not None
+        _, deserializer = CreateSerde(self.config.remote_serde, self.metadata, self.config)
+        
+        # Step 3: Define background worker for layerwise decoding and transfer
+        def _layerwise_load_worker():
+            try:
+                # Since kvcodec packs 3 layers per video, we decode in groups of 3 layers
+                layers_per_video = 3
+                num_videos = (self.num_layers + layers_per_video - 1) // layers_per_video
+                
+                # Use scheduler to determine number of workers
+                num_workers = self._kvcodec_scheduler(num_videos)
+                
+                logger.info(f"Starting layerwise decode for request {req_id}, "
+                           f"{self.num_layers} layers, {num_videos} videos, "
+                           f"using {num_workers} workers")
+                
+                # Fetch all data at once
+                t_fetch_start = time.perf_counter()
+                all_reordered_chunks: List[Tuple[CacheEngineKey, MemoryObj, int, int]] = []
+                for location, blocks in block_mapping.items():
+                    keys = [key for key, _, _ in blocks]
+                    
+                    # Get raw serialized data from storage backend
+                    backend = self.storage_manager.storage_backends.get(location)
+                    if backend is not None and hasattr(backend, 'batched_get_serialized'):
+                        memory_objs = backend.batched_get_serialized(keys=keys)
+                        # logger.info(f"[ALL-AT-ONCE] Successfully fetched serialized data for {len(memory_objs)} keys")
+                    else:
+                        logger.warning(
+                            f"Backend {location} doesn't support batched_get_serialized, "
+                            "using regular batched_get"
+                        )
+                        memory_objs = self.storage_manager.batched_get(
+                            keys=keys,
+                            location=location,
+                        )
+                    
+                    if memory_objs is None:
+                        logger.warning(f"Failed to get memory objects from storage backend {location}")
+                        continue
+                    
+                    for (key, start, end), memory_obj in zip(blocks, memory_objs, strict=False):
+                        if memory_obj is not None:
+                            # 从 BytesBufferMemoryObj 获取序列化的 bytes 数据
+                            serialized_data = memory_obj.raw_data
+        
+                            # 反序列化得到视频列表和 tensor shape
+                            videos_bytes, tensor_shape = deserializer._deserialize_videos_with_metadata(serialized_data)
+                            all_reordered_chunks.append((key, videos_bytes, tensor_shape, start, end))
+                            logger.info(f"Successfully fetched serialized data for {len(memory_objs)} from {start} to {end} keys")
+                
+                t_fetch_end = time.perf_counter()
+                logger.info(f"[PROFILE] All data fetched at once, cost {(t_fetch_end - t_fetch_start) * 1000:.2f} ms")
+                
+                # Define function to process a single video
+                def _process_single_video(video_idx: int):
+                    """Process a single video: fetch, decode and transfer to GPU"""
+                    try:
+                        start_layer = video_idx * layers_per_video
+                        end_layer = min(start_layer + layers_per_video, self.num_layers)
+                        
+                        logger.debug(f"Worker processing video {video_idx}, layers {start_layer} to {end_layer-1} for request {req_id}")
+                        
+                        # Use pre-fetched data
+                        reordered_chunks = all_reordered_chunks
+                        
+                        if len(reordered_chunks) == 0:
+                            logger.warning(f"No data fetched for video {video_idx}, layers {start_layer} to {end_layer-1}")
+                            return
+
+                        # Decode this video (these layers) for all chunks
+                        t_decode_start = time.perf_counter()
+                        for chunk_idx, (key, videos_bytes, tensor_shape, start, end) in enumerate(reordered_chunks):
+                            # Deserialize only the layers in this video
+                            decoded_mem_obj = deserializer.deserialize(
+                                videos_bytes[video_idx],
+                                tensor_shape,
+                                layer_start_idx=start_layer,
+                                req_id=req_id,
+                                deserialize_signal=deserialize_signal
+                            )
+
+                            # Transfer decoded layers to GPU
+                            # The decoded_mem_obj contains the full tensor, but we only care about
+                            # the layers we just decoded
+                            for layer_id in range(start_layer, end_layer):
+                                self.gpu_connector.to_gpu(
+                                    decoded_mem_obj,
+                                    start,
+                                    end,
+                                    layer_id=layer_id,
+                                    **kwargs
+                                )
+                                
+                                # Set signal after this layer is transferred to GPU
+                                # This allows inference to start immediately for this layer
+                                if deserialize_signal is not None and req_id is not None:
+                                    deserialize_signal.set_layer_ready(req_id, layer_id)
+                                    # logger.info(f"[PIPELINE] Layer {layer_id} ready on GPU for request {req_id}")
+                                
+                                # After first layer of first chunk, trigger callback
+                                if (layer_id == 0 and chunk_idx == 0 and 
+                                    first_layer_callback is not None and req_id is not None):
+                                    first_layer_callback(req_id)
+                            
+                            # Clean up the decoded memory object
+                            if hasattr(decoded_mem_obj, 'ref_count_down'):
+                                decoded_mem_obj.ref_count_down()
+                        
+                        # logger.info(f"Video {video_idx} processing completed")
+                        
+                    except Exception as e:
+                        logger.error(f"Error processing video {video_idx}: {e}", exc_info=True)
+                        raise
+                
+                # Submit all video processing tasks to thread pool
+                # The thread pool will automatically distribute them to workers按照 FIFO
+                futures = []
+                for video_idx in range(num_videos):
+                    future = self.kvcodec_thread_pool.submit(_process_single_video, video_idx)
+                    futures.append(future)
+                
+                # Wait for all videos to complete
+                for future in as_completed(futures):
+                    try:
+                        future.result()
+                    except Exception as e:
+                        logger.error(f"Video processing failed: {e}", exc_info=True)
+                
+                # Clean up serialized memory objects
+                for memory_obj in memory_objs:
+                    if self.remove_after_retrieve and not self._is_passive():
+                        # Only remove after all videos are processed
+                        pass
+                    memory_obj.ref_count_down()
+                
+                # Clean up keys after all videos are processed
+                if self.remove_after_retrieve and not self._is_passive():
+                    for location, blocks in block_mapping.items():
+                        keys = [key for key, _, _ in blocks]
+                        for key in keys:
+                            self.storage_manager.remove(key)
+                
+                # Log completion
+                onload_time = time.perf_counter() - t
+                retrieved_tokens = torch.sum(ret_mask)
+                self.stats_monitor.on_retrieve_finished(
+                    monitor_req_id, retrieved_tokens
+                )
+                logger.info(
+                    "Retrieved %d out of %d required tokens (from %d total tokens)."
+                    " cost %.4f ms;",
+                    retrieved_tokens,
+                    num_required_tokens,
+                    len(tokens),
+                    onload_time * 1000,
+                )
+                
+            except Exception as e:
+                logger.error(
+                    f"Error in layerwise loading worker for request {req_id}: {e}",
+                    exc_info=True,
+                )
+            finally:
+                # Clean up pipeline signal and request_id after function completes
+                from vllm.forward_context import set_signal_for_layer, set_request_id
+                set_signal_for_layer(None)
+                set_request_id(None)
+        
+        # Step 4: Start background thread
+        worker_thread = threading.Thread(
+            target=_layerwise_load_worker,
+            name=f"lmcache_kvcodec_loader_{req_id}",
+            daemon=True,
+        )
+        worker_thread.start()
+        
         return ret_mask
 
     @_lmcache_nvtx_annotate

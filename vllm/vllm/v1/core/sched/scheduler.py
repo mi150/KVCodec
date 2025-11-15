@@ -208,6 +208,7 @@ class Scheduler(SchedulerInterface):
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
         scheduled_spec_decode_tokens: dict[str, list[int]] = {}
+        # Liang: sleep 0.01s将python解释器释放给其他线程
         time.sleep(0.01)
         # For logging.
         scheduled_timestamp = time.monotonic()
@@ -1299,7 +1300,6 @@ class Scheduler(SchedulerInterface):
             return False
 
         # Now that the blocks are ready, actually cache them.
-        logger.info(f"DEBUG: request.num_computed_tokens={request.num_computed_tokens}")
         (block_ids, ) = self.kv_cache_manager.get_block_ids(request.request_id)
         num_computed_tokens = len(block_ids) * self.block_size
         # Handle the case where num request tokens less than one block.
@@ -1311,7 +1311,6 @@ class Scheduler(SchedulerInterface):
 
         # Update the request state for scheduling.
         request.num_computed_tokens = num_computed_tokens
-        logger.info(f"DEBUG: request.num_computed_tokens={request.num_computed_tokens} in _update_waiting_for_remote_kv, {len(block_ids)}, {self.block_size}")
         # Return that we are ready.
         self.finished_recving_kv_req_ids.remove(request.request_id)
         return True

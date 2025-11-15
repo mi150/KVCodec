@@ -700,6 +700,11 @@ class LMCacheConnectorV1Impl:
         # Liang: 添加线程池，最大并发worker为1
         self._executor = ThreadPoolExecutor(max_workers=1)
 
+        # Liang: 添加同步信号，用于layerwise pipeline inference
+        from vllm.forward_context import LayerDeserializeSignal
+        self.deserialize_signal = LayerDeserializeSignal()
+        logger.info("Initialized LayerDeserializeSignal for pipeline inference")
+
         logger.info(
             f"LMCache initialized for role {role} with version {utils.get_version()}, "
             f"vllm version {VLLM_VERSION}, "
@@ -796,6 +801,9 @@ class LMCacheConnectorV1Impl:
             The number of elements in kv_caches and layer_names should be
             the same.
         """
+        # Note (Liang): deserialize_signal and request_id are now injected into forward_context
+        # by retrieve_kvcodec function in cache_engine.py for better lifecycle management
+        
         self.current_layer = 0
 
         if len(self.kv_caches) == 0:
@@ -873,7 +881,48 @@ class LMCacheConnectorV1Impl:
         token_mask[:masked_token_count] = False
 
         lmcache_cached_tokens = request.load_spec.lmcache_cached_tokens
-        if self.use_layerwise:
+        
+        # Liang: 检查是否使用kvcodec或cachegen进行异步layerwise加载
+        use_kvcodec_async = (
+            self.config.remote_serde == "kvcodec"
+        )
+        # Liang: 使用kvcodec进行异步layerwise加载
+        if use_kvcodec_async:
+            logger.info(f"Liang: Using kvcodec for async layerwise loading")
+            # Define callback to mark request as finished after first layer
+            def first_layer_callback(req_id: str):
+                self.finished_recving.add(req_id)
+            
+            # Use asynchronous layerwise retrieve with kvcodec
+            sync = is_last
+            ret_token_mask = self.lmcache_engine.retrieve_kvcodec(
+                tokens[:lmcache_cached_tokens],
+                mask=token_mask[:lmcache_cached_tokens],
+                req_id=request.req_id,
+                first_layer_callback=first_layer_callback,
+                deserialize_signal=self.deserialize_signal,
+                kvcaches=kvcaches,
+                slot_mapping=slot_mapping[:lmcache_cached_tokens],
+                request_configs=request.request_configs,
+                sync=sync,
+            )
+            
+            # Check the result
+            num_retrieved_tokens = ret_token_mask.sum().item()
+            num_expected_tokens = (
+                lmcache_cached_tokens - request.load_spec.vllm_cached_tokens
+            )
+            if num_retrieved_tokens < num_expected_tokens:
+                logger.error(
+                    "The number of retrieved tokens is less than the "
+                    "expected number of tokens! This should not happen!"
+                )
+                logger.error(
+                    "Num retrieved tokens: %d, num expected tokens: %d",
+                    num_retrieved_tokens,
+                    num_expected_tokens,
+                )
+        elif self.use_layerwise:
             sync = is_last
             # NOTE(Jiayi): Perform blending before layerwise prefix caching
             if self.enable_blending:
@@ -922,13 +971,13 @@ class LMCacheConnectorV1Impl:
                     num_expected_tokens,
                 )
             
-        # Liang: 将执行完成的req添加到finished_recving
-        # TODO: 修改成kvcodec的async版本
-        if self.config.remote_serde == "kvcodec" or self.config.remote_serde == "cachegen":
-            self.finished_recving.add(request.req_id)
-            logger.info(f"Liang: Added request {request.req_id} to finished_recving")
-        else:
-            pass
+            # Liang: 将执行完成的req添加到finished_recving
+            # TODO: 修改成kvcodec的async版本
+            if self.config.remote_serde == "kvcodec" or self.config.remote_serde == "cachegen":
+                self.finished_recving.add(request.req_id)
+                logger.info(f"Liang: Added request {request.req_id} to finished_recving")
+            else:
+                pass
 
     @_lmcache_nvtx_annotate
     def wait_for_layer_load(self, layer_name: str) -> None:

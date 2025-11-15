@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import threading
 import time
 from collections import defaultdict
 from contextlib import contextmanager
@@ -158,6 +159,54 @@ class DPMetadata:
         return self.local_sizes
 
 
+class LayerDeserializeSignal:
+    """管理每个request的每一层deserialize完成状态的信号器"""
+    
+    def __init__(self):
+        # key: (req_id, layer_idx) -> threading.Event
+        self._signals: dict[tuple[str, int], threading.Event] = {}
+        self._lock = threading.Lock()
+    
+    def get_or_create_event(self, req_id: str, layer_idx: int) -> threading.Event:
+        """获取或创建指定request和layer的Event对象"""
+        key = (req_id, layer_idx)
+        with self._lock:
+            if key not in self._signals:
+                self._signals[key] = threading.Event()
+            return self._signals[key]
+    
+    def set_layer_ready(self, req_id: str, layer_idx: int):
+        """标记某个request的某一层已经deserialize完成"""
+        event = self.get_or_create_event(req_id, layer_idx)
+        event.set()
+    
+    def wait_layer_ready(self, req_id: str, layer_idx: int, timeout: float = 60.0) -> bool:
+        """等待某个request的某一层deserialize完成
+        
+        Args:
+            req_id: 请求ID
+            layer_idx: 层索引
+            timeout: 超时时间（秒）
+            
+        Returns:
+            True如果在超时前完成，False如果超时
+        """
+        event = self.get_or_create_event(req_id, layer_idx)
+        return event.wait(timeout=timeout)
+    
+    def is_layer_ready(self, req_id: str, layer_idx: int) -> bool:
+        """检查某个request的某一层是否已经deserialize完成"""
+        event = self.get_or_create_event(req_id, layer_idx)
+        return event.is_set()
+    
+    def clear_request(self, req_id: str):
+        """清除某个request的所有信号"""
+        with self._lock:
+            keys_to_remove = [key for key in self._signals.keys() if key[0] == req_id]
+            for key in keys_to_remove:
+                del self._signals[key]
+
+
 @dataclass
 class ForwardContext:
     # copy from vllm_config.compilation_config.static_forward_context
@@ -177,7 +226,7 @@ class ForwardContext:
     # by default NONE, no cudagraph is used.
     cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE
     batch_descriptor: Optional[BatchDescriptor] = None
-
+    req_ids: Optional[list[str]] = None
     def __post_init__(self):
         assert self.cudagraph_runtime_mode in [
             CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL], \
@@ -185,6 +234,11 @@ class ForwardContext:
 
 
 _forward_context: Optional[ForwardContext] = None
+
+# Global variables for layer-wise pipeline inference
+# Managed separately from ForwardContext for better lifecycle control
+_layer_deserialize_signal: Optional[LayerDeserializeSignal] = None
+_current_request_id: Optional[str] = None
 
 
 def get_forward_context() -> ForwardContext:
@@ -203,7 +257,9 @@ def set_forward_context(
         num_tokens: Optional[int] = None,
         num_tokens_across_dp: Optional[torch.Tensor] = None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
-        batch_descriptor: Optional[BatchDescriptor] = None):
+        batch_descriptor: Optional[BatchDescriptor] = None,
+        req_ids: Optional[list[str]] = None
+        ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
     Here we can inject common logic for every model forward pass.
@@ -229,6 +285,7 @@ def set_forward_context(
         dp_metadata=dp_metadata,
         cudagraph_runtime_mode=cudagraph_runtime_mode,
         batch_descriptor=batch_descriptor,
+        req_ids=req_ids,
     )
 
     try:
@@ -271,3 +328,122 @@ def set_forward_context(
                                 forward_stats)
 
         _forward_context = prev_context
+
+# Liang: 添加获取当前layer deserialize信号的接口
+def get_signal_for_layer() -> Optional[LayerDeserializeSignal]:
+    """Get the current layer deserialize signal for pipeline inference.
+    
+    Returns:
+        The current LayerDeserializeSignal instance, or None if not set.
+    """
+    return _layer_deserialize_signal
+
+# Liang: 添加设置当前layer deserialize信号的接口
+def set_signal_for_layer(signal: Optional[LayerDeserializeSignal]) -> None:
+    """Set the layer deserialize signal for pipeline inference.
+    
+    Args:
+        signal: The LayerDeserializeSignal instance to set, or None to clear.
+    """
+    global _layer_deserialize_signal
+    _layer_deserialize_signal = signal
+
+# Liang: 添加获取当前request id的接口
+def get_request_id() -> Optional[str]:
+    """Get the current request ID for pipeline inference.
+    
+    Returns:
+        The current request ID, or None if not set.
+    """
+    return _current_request_id
+
+# Liang: 添加设置当前request id的接口
+def set_request_id(request_id: Optional[str]) -> None:
+    """Set the request ID for pipeline inference.
+    
+    Args:
+        request_id: The request ID to set, or None to clear.
+    """
+    global _current_request_id
+    _current_request_id = request_id
+
+# Liang: 添加检查当前batch是否需要等待layer deserialize的接口
+def should_wait_for_deserialize(batch_request_ids: Optional[list[str]] = None) -> bool:
+    """Check if the current forward pass should wait for layer deserialization.
+    
+    This function determines whether the current batch contains the request
+    that is currently being deserialized, and thus needs to wait.
+    
+    Note: During torch.compile, this function returns False (no wait) to avoid
+    compilation errors. The actual waiting logic only executes at runtime.
+    
+    Args:
+        batch_request_ids: List of request IDs in the current batch.
+                          If None, will try to extract from forward_context.
+                          If extraction fails, will assume waiting is needed
+                          (conservative approach for single-request batches).
+    
+    Returns:
+        True if should wait for deserialization, False otherwise.
+    """
+    # During compilation, return False (no wait) to avoid compilation errors
+    if torch.compiler.is_compiling():
+        return False
+    # Get the request ID that is currently being deserialized
+    deserialize_req_id = get_request_id()
+    
+    # If no request is being deserialized, no need to wait
+    if deserialize_req_id is None:
+        logger.info(f"[PIPELINE] No request ID, no need to wait")
+        return False
+    
+    # If signal is not set, no need to wait
+    if get_signal_for_layer() is None:
+        logger.info(f"[PIPELINE] No signal for layer, no need to wait")
+        return False
+    
+    # If batch_request_ids is not provided, try to extract from forward_context
+    if batch_request_ids is None:
+        try:
+            forward_ctx = get_forward_context()
+            # Try to extract request IDs from attn_metadata
+            # This is a best-effort approach and may not work for all vLLM versions
+            attn_metadata = forward_ctx.attn_metadata
+            
+            # For v1 attention backends, attn_metadata might be a dict
+            if isinstance(attn_metadata, dict):
+                # Try to get request_ids from any of the attention metadata
+                for metadata in attn_metadata.values():
+                    if hasattr(metadata, 'request_ids'):
+                        batch_request_ids = metadata.request_ids
+                        logger.info(f"[PIPELINE] Extracted batch request IDs: {batch_request_ids}")
+                        break
+            # For v0 attention backends, attn_metadata is a single object
+            elif hasattr(attn_metadata, 'request_ids'):
+                batch_request_ids = attn_metadata.request_ids
+            
+            # If we still can't extract, fall back to conservative behavior
+            if batch_request_ids is None:
+                logger.info(
+                    "[PIPELINE] Cannot extract batch request IDs, "
+                    "assuming single-request batch needs to wait"
+                )
+                return True
+                
+        except Exception as e:
+            logger.info(
+                f"[PIPELINE] Failed to extract batch request IDs: {e}, "
+                "assuming single-request batch needs to wait"
+            )
+            return True
+    
+    # Check if the deserialize request is in the current batch
+    if isinstance(batch_request_ids, (list, tuple)):
+        return deserialize_req_id in batch_request_ids
+    
+    # If batch_request_ids is a single string, compare directly
+    if isinstance(batch_request_ids, str):
+        return deserialize_req_id == batch_request_ids
+    
+    # Conservative fallback: if we can't determine, assume we need to wait
+    return True

@@ -11,8 +11,7 @@ import threading
 import os
 os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
 
-from typing import Optional, List
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Optional, Tuple
 # Third Party
 import torch
 
@@ -60,7 +59,6 @@ class KVCodecDeserializer(Deserializer):
         self.dtype = metadata.kv_dtype
         self.cachegen_config = KVCodecConfig.from_model_name(metadata.model_name)
         self.chunk_size = config.chunk_size
-        self.output_buffer: Optional[torch.Tensor] = None
         self.fmt = metadata.fmt
         self.key_bins = self.make_key_bins(self.cachegen_config)
         self.value_bins = self.make_value_bins(self.cachegen_config)
@@ -69,6 +67,18 @@ class KVCodecDeserializer(Deserializer):
         _ensure_gst_init()
         # 存储metadata用于获取worker信息
         self.metadata = metadata
+        
+        # 从 metadata.kv_shape 初始化 output_buffer
+        # kv_shape format: (num_layers, 2, chunk_size, num_kv_heads, head_size)
+        num_layers, _, _, num_heads, head_size = metadata.kv_shape
+        gpu_id = self._get_gpu_id()
+        # 初始化 output_buffer，使用 chunk_size 作为 num_tokens 维度
+        # Shape: (num_layers, 2, num_tokens, num_heads, head_size)
+        self.output_buffer = torch.zeros(
+            (num_layers, 2, self.chunk_size, num_heads, head_size), 
+            dtype=torch.float16
+        ).to(f"cuda:{gpu_id}")
+        logger.info(f"Initialized output_buffer with shape {self.output_buffer.shape} on GPU {gpu_id}")
 
     def make_key_bins(self, config: KVCodecConfig) -> torch.Tensor:
         ret = torch.zeros(config.nlayers)
@@ -81,16 +91,6 @@ class KVCodecDeserializer(Deserializer):
         for spec in config.vspecs:
             ret[spec.start_layer : spec.end_layer] = spec.bins
         return ret.cuda()
-
-    def get_output_buffer(self, nlayers: int, nchannels: int, ntokens: int):
-        if (
-            self.output_buffer is None
-            or self.output_buffer.shape[1] != 2 * nlayers * nchannels
-        ):
-            self.output_buffer = torch.zeros(
-                (self.chunk_size, 2 * nlayers * nchannels), dtype=torch.uint8
-            ).cuda()
-        return self.output_buffer[:ntokens, :]
 
     def _deserialize_videos_with_metadata(self, serialized_bytes: bytes):
         """
@@ -152,8 +152,6 @@ class KVCodecDeserializer(Deserializer):
                 temp_video_path = temp_video.name
                 temp_video.write(video_bytes)
             
-            # logger.info(f"DEBUG: Thread processing layers {st}-{end}, temp_file={temp_video_path}")
-            
             # 使用C++实现解码，直接将解码结果写入 self.output_buffer 对应列区间
             # 注意：不同线程写入不同的层区间，因此是线程安全的
             c_ops.decode_video_to_tensors_cpp(
@@ -166,6 +164,7 @@ class KVCodecDeserializer(Deserializer):
                 int(32),
                 int(128),
             )
+
             # 使用python实现
             # self.decode_video_to_tensors(
             #     video_file=temp_video_path,
@@ -195,131 +194,69 @@ class KVCodecDeserializer(Deserializer):
         """
         if hasattr(self.metadata, 'worker_id'):
             gpu_id = self.metadata.worker_id % torch.cuda.device_count()
-            logger.info(f"Calculated GPU ID from worker_id: worker_id={self.metadata.worker_id}, gpu_id={gpu_id}")
             return gpu_id
         # 默认使用GPU 0
         logger.warning("Failed to get GPU ID from metadata, using default 0")
         return 0
 
-    # TODO(Jiayi): A lot of memory copies can be avoided in this function.
     @_lmcache_nvtx_annotate
     def deserialize(
         self, 
-        buffer_memory_obj: BytesBufferMemoryObj,
-        layer_indices: Optional[List[int]] = None,
+        video_bytes: bytes,
+        tensor_shape: Tuple[int, int, int, int, int],
+        layer_start_idx: Optional[int] = None,
+        req_id: Optional[str] = None,
+        deserialize_signal: Optional[Any] = None,
     ) -> MemoryObj:
         """Deserialize video data to KV cache tensors.
         
         Args:
-            buffer_memory_obj: The serialized data buffer
-            layer_indices: Optional list of layer indices to decode. If None, decode all layers.
-                          If provided, only decode the specified layers.
+            buffer_memory_obj: BytesBufferMemoryObj containing serialized data with metadata and videos
+            layer_start_idx: Optional starting layer index. If None, decode all layers.
+                           If provided, decode 3 layers starting from this index.
+                           For example, layer_start_idx=3 means decode layers 3, 4, 5.
+            req_id: Optional request ID for signaling layer completion
+            deserialize_signal: Optional LayerDeserializeSignal instance for pipeline inference
         
         Returns:
             MemoryObj containing the decoded KV cache data
         """
         # 动态获取当前worker的GPU ID，支持张量并行
         gpu_id = self._get_gpu_id()
-        temp_files = []  # 记录所有临时文件路径
         
-        logger.info(f"Starting deserialize on GPU {gpu_id} (worker_id={self.metadata.worker_id}), layer_indices={layer_indices}")
-        
-        try:
-            # 从 BytesBufferMemoryObj 获取序列化的 bytes 数据
-            serialized_data = buffer_memory_obj.raw_data
-            
-            # 反序列化得到视频列表和 tensor shape
-            videos_bytes, tensor_shape = self._deserialize_videos_with_metadata(serialized_data)
-            
-            # 从 tensor_shape 获取各种参数
-            # tensor_config is [2, num_layers, num_tokens, num_heads, head_size]
-            _, num_layers, num_tokens, num_heads, head_size = tensor_shape
-            # logger.info(f"DEBUG: num_layers, num_tokens, num_heads, head_size={num_tokens},{num_layers},{num_heads},{head_size}")
-            
-            # Determine which layers to decode
-            if layer_indices is None:
-                layers_to_decode = list(range(num_layers))
+        temp_file_path = None  # 记录临时文件路径
+        _, num_layers, num_tokens, num_heads, head_size = tensor_shape
+
+        try:    
+            # 确定要解码的层范围
+            # 每个视频文件包含3层数据
+            if layer_start_idx is not None:
+                st = layer_start_idx
+                end = min(st + 3, num_layers)  # 最多3层，不超过总层数
             else:
-                layers_to_decode = layer_indices
+                # 如果没有指定起始层，解码所有层
+                st = 0
+                end = num_layers
             
-            # Create output buffer (only for layers we're decoding, or full buffer)
-            if layer_indices is None:
-                # Decode all layers
-                self.output_buffer = torch.zeros(
-                        (num_layers, 2, num_tokens, num_heads, head_size), dtype=torch.float16
-                    ).to(f"cuda:{gpu_id}")
-            else:
-                # Decode specific layers - still need full buffer for C++ decoder
-                self.output_buffer = torch.zeros(
-                        (num_layers, 2, num_tokens, num_heads, head_size), dtype=torch.float16
-                    ).to(f"cuda:{gpu_id}")
+            # 直接调用解码函数
+            temp_file_path = self._decode_single_video_task(
+                video_bytes, st, end, num_tokens, gpu_id
+            )
             
-            # 使用线程池并行解码多个视频
-            # 计算需要的线程数（每3层一个视频）
-            # 如果指定了layer_indices，只解码包含这些层的视频
-            if layer_indices is not None:
-                # 确定需要解码的视频（每个视频包含3层）
-                videos_to_decode = set()
-                for layer_idx in layers_to_decode:
-                    video_idx = layer_idx // 3
-                    videos_to_decode.add(video_idx)
-                videos_to_decode = sorted(list(videos_to_decode))
-                logger.info(f"DEBUG: Decoding specific videos: {videos_to_decode} for layers {layers_to_decode}")
-            else:
-                num_videos = (num_layers + 2) // 3
-                videos_to_decode = list(range(num_videos))
-            
-            # 降低并发数以避免GStreamer资源竞争
-            # GStreamer和NvBufSurface不适合高并发，建议最多2-4个并发
-            max_workers = min(len(videos_to_decode), 4)
-            
-            # logger.info(f"DEBUG: Starting parallel decoding with {max_workers} workers for {len(videos_to_decode)} videos")
-            
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                # 提交所有解码任务
-                futures = []
-                
-                for video_idx in videos_to_decode:
-                    st = video_idx * 3
-                    end = min(st + 3, num_layers)  # 防止最后一组不满3个
-                    
-                    if video_idx >= len(videos_bytes):
-                        logger.error(f"Video index {video_idx} exceeds available videos {len(videos_bytes)}")
-                        break
-                    
-                    video_bytes = videos_bytes[video_idx]
-                    
-                    # 提交解码任务到线程池
-                    future = executor.submit(
-                        self._decode_single_video_task,
-                        video_bytes, st, end, num_tokens, gpu_id
-                    )
-                    futures.append(future)
-                
-                # 等待所有任务完成并收集临时文件路径
-                for future in as_completed(futures):
-                    try:
-                        temp_file_path = future.result()
-                        temp_files.append(temp_file_path)
-                    except Exception as e:
-                        logger.error(f"Error in video decoding thread: {e}")
-                        raise e
-            
-            # logger.info(f"DEBUG: All video decoding completed")
-            # logger.info(f"DEBUG: self.output_buffer.shape={self.output_buffer.shape}, dtype={self.output_buffer.dtype}, numel={self.output_buffer.numel()}, element_size={self.output_buffer.element_size()}")
+            # Note: Signal setting moved to cache_engine.py after GPU transfer
             
             memory_obj = TensorMemoryObj(
-                raw_data=self.output_buffer,
+                raw_data=self.output_buffer[:, :, :num_tokens, :, :],
                 metadata=MemoryObjMetadata(
-                    shape=self.output_buffer.shape,
+                    shape=(num_layers, 2, num_tokens, num_heads, head_size),
                     dtype=self.output_buffer.dtype,
                     address=-1,
-                    phy_size=self.output_buffer.numel() * self.output_buffer.element_size(),
+                    phy_size=num_layers * 2 * num_tokens * num_heads * head_size * self.output_buffer.element_size(),
                     ref_count=-1,  # HACK: avoid mis-free
                     fmt=MemoryFormat.KV_2LTD,
                 ),
                 parent_allocator=None,
-            )
+            )           
             return memory_obj
             
         except Exception as e:
@@ -330,13 +267,12 @@ class KVCodecDeserializer(Deserializer):
             raise e
 
         finally:
-            # 清理所有临时文件
-            for temp_file_path in temp_files:
-                if temp_file_path and os.path.exists(temp_file_path):
-                    try:
-                        os.unlink(temp_file_path)
-                    except Exception as e:
-                        logger.warning(f"Failed to delete temp file {temp_file_path}: {e}")
+            # 清理临时文件
+            if temp_file_path and os.path.exists(temp_file_path):
+                try:
+                    os.unlink(temp_file_path)
+                except Exception as e:
+                    logger.warning(f"Failed to delete temp file {temp_file_path}: {e}")
 
     # 异步设置管道状态为 NULL
     def set_pipeline_null(self, pipeline):

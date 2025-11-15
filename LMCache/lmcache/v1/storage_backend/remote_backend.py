@@ -392,6 +392,93 @@ class RemoteBackend(StorageBackendInterface):
         )
         return decompressed_memory_objs
 
+    # Liang: 添加批量获取序列化数据，用于kvcodec的异步layerwise加载
+    def batched_get_serialized(
+        self,
+        keys: List[CacheEngineKey],
+    ) -> List[Optional[MemoryObj]]:
+        """Get serialized memory objects without deserializing them.
+        
+        This is useful for kvcodec where we want to deserialize layer by layer.
+        
+        Returns:
+            List of BytesBufferMemoryObj (serialized data), not deserialized.
+        """
+        if self.connection is None:
+            logger.warning("Connection is None in batched_get_serialized, returning None")
+            return [None] * len(keys)
+
+        # For MLA worker id as 0 mode, use worker_id 0
+        if self._mla_worker_id_as0_mode:
+            new_keys = [
+                CacheEngineKey(
+                    key.fmt,
+                    key.model_name,
+                    key.world_size,
+                    0,
+                    key.chunk_hash,
+                    key.request_configs,
+                )
+                for key in keys
+            ]
+        else:
+            new_keys = keys
+
+        t1 = time.perf_counter()
+        # batched get
+        if self.connection.support_batched_get():
+            future = asyncio.run_coroutine_threadsafe(
+                self.connection.batched_get(new_keys), self.loop
+            )
+            try:
+                memory_objs = future.result(self.blocking_timeout_secs)
+            except Exception as e:
+                if isinstance(e, TimeoutError):
+                    logger.warning(
+                        "batched get serialized timeout, trigger cancel the future task"
+                    )
+                    future.cancel()
+                with self.lock:
+                    self.connection = None
+                    self.failure_time = time.time()
+                logger.warning(
+                    f"Error occurred in batched_get_serialized: {e}, returning None list"
+                )
+                return [None] * len(keys)
+        else:
+            futures = [
+                asyncio.run_coroutine_threadsafe(self.connection.get(key), self.loop)
+                for key in new_keys
+            ]
+            memory_objs = []
+            failed = False
+            for fut in futures:
+                if not failed:
+                    try:
+                        memory_obj = fut.result(self.blocking_timeout_secs)
+                    except Exception as e:
+                        failed = True
+                        if isinstance(e, TimeoutError):
+                            logger.warning("get timeout, cancel the future task")
+                        fut.cancel()
+                        with self.lock:
+                            self.connection = None
+                            self.failure_time = time.time()
+                        logger.warning(f"Error occurred in get: {e}, setting connection to None")
+                        memory_objs.append(None)
+                    else:
+                        memory_objs.append(memory_obj)
+                else:
+                    memory_objs.append(None)
+                    fut.cancel()
+
+        t2 = time.perf_counter()
+        self.stats_monitor.update_interval_remote_time_to_get_sync((t2 - t1) * 1000)
+        logger.info(f"Batched get serialized takes {(t2 - t1) * 1000:.6f} msec")
+        
+        # Return serialized data WITHOUT deserializing
+        return memory_objs
+
     async def support_batched_async_contains(self) -> bool:
         return (
             self.connection is not None
