@@ -353,7 +353,7 @@ class Scheduler(SchedulerInterface):
                     # logger.info(f"Liang: {request.request_id} is_ready: {is_ready}")
                     if is_ready:
                         request.status = RequestStatus.WAITING
-                        if self.remote_serde in ("kvcodec", "cachegen"):
+                        if self.remote_serde in ("kvcodec"):
                             # Liang: 重新计算 num_new_tokens 以确保正确
                             num_new_tokens_for_remote = min(
                                 request.num_tokens - request.num_computed_tokens,
@@ -538,7 +538,7 @@ class Scheduler(SchedulerInterface):
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
                     continue
                 # Liang: 如果remote_serde是kvcodec或cachegen，将请求状态设置为WAITING_FOR_REMOTE_KVS
-                elif self.remote_serde in ("kvcodec", "cachegen") and num_external_computed_tokens > 0:
+                elif self.remote_serde in ("kvcodec") and num_external_computed_tokens > 0:
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
 
                 req_index += 1

@@ -973,7 +973,7 @@ class LMCacheConnectorV1Impl:
             
             # Liang: 将执行完成的req添加到finished_recving
             # TODO: 修改成kvcodec的async版本
-            if self.config.remote_serde == "kvcodec" or self.config.remote_serde == "cachegen":
+            if self.config.remote_serde == "kvcodec":
                 self.finished_recving.add(request.req_id)
                 logger.info(f"Liang: Added request {request.req_id} to finished_recving")
             else:
@@ -1209,7 +1209,7 @@ class LMCacheConnectorV1Impl:
         self, finished_req_ids: set[str]
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
         # Liang: 添加finished_recving for async执行
-        if self.config.remote_serde == "kvcodec" or self.config.remote_serde == "cachegen":
+        if self.config.remote_serde == "kvcodec":
             return None, self.finished_recving
         else:
             return None, None
