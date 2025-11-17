@@ -5,6 +5,8 @@
 
 #include <torch/extension.h>
 
+#include <c10/cuda/CUDAGuard.h>
+
 #include <stdexcept>
 #include <string>
 #include <mutex>
@@ -12,6 +14,8 @@
 
 // DeepStream NvBufSurface
 #include <nvbufsurface.h>
+// 颜色空间/格式转换
+#include <nvbufsurftransform.h>
 
 namespace {
 
@@ -50,9 +54,9 @@ struct DecodeContext {
       f = f.unsqueeze(0); // [1, H, W, 3]
     }
 
-    const int64_t Ff = f.size(0);
-    const int64_t Ht = f.size(1);
-    const int64_t Feat_concat = f.size(2);
+    const int64_t Ff = f.size(0); // number of frames (通常1)
+    const int64_t Ht = f.size(1); // 高度
+    const int64_t Feat_concat = f.size(2); // 宽度 (这里把宽当成拼接的特征维)
     const int64_t B = f.size(3); // 通道数（通常为 3）
 
     const int64_t head_num = static_cast<int64_t>(headnum) * 2; // K 与 V 已在通道维拼接
@@ -89,6 +93,9 @@ struct DecodeContext {
 };
 
 static at::Tensor buffer_to_image_tensor(GstBuffer* buf, int gpu_id) {
+  // 确保当前 CUDA 设备与解码/输出使用的 gpu_id 一致
+  c10::cuda::CUDAGuard device_guard(gpu_id);
+
   GstMapInfo map;
   if (!gst_buffer_map(buf, &map, GST_MAP_READ)) {
     throw std::runtime_error("gst_buffer_map failed");
@@ -101,48 +108,78 @@ static at::Tensor buffer_to_image_tensor(GstBuffer* buf, int gpu_id) {
   }
 
   NvBufSurfaceParams& p = surface->surfaceList[0];
+  if (p.dataPtr == nullptr || p.width == 0 || p.height == 0) {
+    gst_buffer_unmap(buf, &map);
+    throw std::runtime_error("Invalid NvBufSurfaceParams: empty data or zero size");
+  }
   const int height = static_cast<int>(p.height);
   const int width  = static_cast<int>(p.width);
+  const int rgb_pitch = width * 3;  // RGB 三通道
 
-  // 在目标 CUDA 设备上分配目标张量（RGBA 四通道，便于与 NVMM RGBA 对齐）
+  // 关键：创建源 surface 的副本并修改其参数（模拟 Python 版本的 __init__ + update_for_rgb）
+  NvBufSurface source_copy{};
+  NvBufSurfaceMemSet(&source_copy, -1, -1, 0);
+  source_copy.gpuId = surface->gpuId;
+  source_copy.batchSize = surface->batchSize;
+  source_copy.numFilled = surface->numFilled;
+  source_copy.isContiguous = surface->isContiguous;
+  source_copy.memType = surface->memType;
+
+  source_copy.surfaceList = static_cast<NvBufSurfaceParams*>(calloc(1, sizeof(NvBufSurfaceParams)));
+  if (!source_copy.surfaceList) {
+    gst_buffer_unmap(buf, &map);
+    throw std::runtime_error("Failed to allocate NvBufSurfaceParams for source_copy");
+  }
+
+  // 复制所有字段并修改 pitch 和 dataSize（模拟 Python 的 update_for_rgb）
+  source_copy.surfaceList[0] = surface->surfaceList[0];
+  source_copy.surfaceList[0].pitch = rgb_pitch;
+  source_copy.surfaceList[0].dataSize = rgb_pitch * height;
+  
+  // 在目标 CUDA 设备上分配 RGB 三通道所需的内存
   auto opts = at::TensorOptions().device(at::kCUDA, gpu_id).dtype(at::kByte);
-  at::Tensor dest = at::zeros({height, width, 4}, opts);
+  at::Tensor dest2d = at::zeros({height, rgb_pitch}, opts);
 
-  // 构造指向 dest 设备内存的 NvBufSurface
+  // 构造指向 dest 设备内存的 NvBufSurface（目标 surface）
   NvBufSurface target{};
   NvBufSurfaceMemSet(&target, -1, -1, 0);
-  target.gpuId = surface->gpuId;
+  target.gpuId = gpu_id;
   target.batchSize = 1;
   target.numFilled = 1;
-  target.isContiguous = surface->isContiguous;
-  target.memType = surface->memType;
+  target.isContiguous = source_copy.isContiguous;
+  target.memType = source_copy.memType;
 
   target.surfaceList = static_cast<NvBufSurfaceParams*>(calloc(1, sizeof(NvBufSurfaceParams)));
-  target.surfaceList[0] = p; // 按值拷贝 NvBufSurfaceParams
-  target.surfaceList[0].width  = width;
-  target.surfaceList[0].height = height;
-  // 统一使用 PITCH 布局的 RGBA（4 通道）格式
-  target.surfaceList[0].layout = NVBUF_LAYOUT_PITCH;
-  target.surfaceList[0].colorFormat = NVBUF_COLOR_FORMAT_RGBA;
-  target.surfaceList[0].pitch  = width * 4;
-  target.surfaceList[0].dataPtr = reinterpret_cast<void*>(dest.data_ptr<uint8_t>());
-  target.surfaceList[0].dataSize = target.surfaceList[0].pitch * height;
+  if (!target.surfaceList) {
+    free(source_copy.surfaceList);
+    gst_buffer_unmap(buf, &map);
+    throw std::runtime_error("Failed to allocate NvBufSurfaceParams for target");
+  }
+
+  // 从源副本拷贝所有字段（模拟 Python 的 struct_copy_from）
+  target.surfaceList[0] = source_copy.surfaceList[0];
+  // 设置目标的 pitch 和 dataSize（模拟 Python 的 mem_copy_from）
+  target.surfaceList[0].pitch = rgb_pitch;
+  target.surfaceList[0].dataSize = rgb_pitch * height;
+  target.surfaceList[0].dataPtr = reinterpret_cast<void*>(dest2d.data_ptr<uint8_t>());
 
   // 使用互斥锁保护NvBufSurfaceCopy（不是线程安全的）
-  int ret;
+  int ret = 0;
   {
     std::lock_guard<std::mutex> lock(nvbuf_mutex);
-    ret = NvBufSurfaceCopy(surface, &target);
+    ret = NvBufSurfaceCopy(&source_copy, &target); // 使用修改后的副本进行拷贝
   }
   
+  free(source_copy.surfaceList);
   free(target.surfaceList);
   gst_buffer_unmap(buf, &map);
   if (ret != 0) {
     throw std::runtime_error("NvBufSurfaceCopy failed");
   }
 
-  // 返回前三个通道（RGB）
-  return dest.index({"...", at::indexing::Slice(0, 3)});
+  // dest2d 已经是 [height, width*3] 的 RGB 数据，直接 reshape 成 [H, W, 3]
+  at::Tensor rgb = dest2d.reshape({height, width, 3});
+  return rgb;
 }
 
 static GstPadProbeReturn on_frame_probed(GstPad* pad, GstPadProbeInfo* info, gpointer user_data) {
@@ -153,7 +190,7 @@ static GstPadProbeReturn on_frame_probed(GstPad* pad, GstPadProbeInfo* info, gpo
   GstBuffer* buf = GST_PAD_PROBE_INFO_BUFFER(info);
   if (!buf) return GST_PAD_PROBE_OK;
 
-  at::Tensor frame = buffer_to_image_tensor(buf, ctx->gpu_id);
+  at::Tensor frame = buffer_to_image_tensor(buf, ctx->gpu_id); // 把 buffer 转成 CUDA uint8 张量
   auto restored = ctx->reverse_one_frame(frame);
   at::Tensor t = restored.first;   // [B, length, 2*headnum, headdim]，length为当前帧覆盖的token数
   at::Tensor idxs = at::clamp(restored.second, 0, ctx->seq_len - 1);
@@ -163,6 +200,7 @@ static GstPadProbeReturn on_frame_probed(GstPad* pad, GstPadProbeInfo* info, gpo
 
   // const int64_t feature_span = 2LL * ctx->headnum * ctx->headdim;
   int local_i = 0;
+  // 循环写入 ctx->output_buffer 的每个层
   for (int layer_idx = ctx->st; layer_idx < ctx->end; ++layer_idx, ++local_i) {
     at::Tensor cur = t.index({local_i}); // [length, 2*headnum, headdim]
 
@@ -221,12 +259,12 @@ void decode_video_to_tensors_cpp(const std::string& video_file,
       "qtdemux ! queue ! "
       "h265parse ! queue ! "
       "nvv4l2decoder gpu-id=" + std::to_string(gpu_id) + " ! queue ! "
-      "nvvideoconvert gpu-id=" + std::to_string(gpu_id) + " ! "
-      "video/x-raw(memory:NVMM), format=RGBA ! queue ! "
+      "nvvideoconvert gpu-id=" + std::to_string(gpu_id) + " ! queue ! "
+      "video/x-raw(memory:NVMM) ! queue ! "
       "fakesink name=fakesink sync=0 async=0";
 
   GError* err = nullptr;
-  GstElement* pipeline = gst_parse_launch(pipeline_desc.c_str(), &err);
+  GstElement* pipeline = gst_parse_launch(pipeline_desc.c_str(), &err); // 创建pipeline
   if (!pipeline) {
     std::string msg = err ? std::string(err->message) : std::string("failed to create pipeline");
     if (err) g_error_free(err);
