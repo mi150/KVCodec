@@ -35,3 +35,12 @@ void reshape_and_cache_back_flash(torch::Tensor& key_value,
                                   torch::Tensor& value_cache,
                                   torch::Tensor& slot_mapping,
                                   const int layer_idx);
+
+// 稀疏帧KV传输：用于视频解码中每帧token不连续的场景
+void sparse_frame_kv_transfer(
+    torch::Tensor& frame_kv,  // [num_layers, 2, length, num_heads, head_size]
+    const torch::Tensor& token_indices,  // [length] 当前帧token在序列中的位置
+    const torch::Tensor& key_value_ptrs,  // [num_layers] 每层的page buffer指针
+    const torch::Tensor& slot_mapping,  // [seq_len] 完整的slot映射
+    const torch::Device& paged_memory_device,
+    const int page_buffer_size);

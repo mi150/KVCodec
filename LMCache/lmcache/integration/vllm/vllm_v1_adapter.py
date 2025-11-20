@@ -840,13 +840,21 @@ class LMCacheConnectorV1Impl:
                 continue
             
             is_last = (idx == last_idx)
-            # 提交任务到线程池
-            self._executor.submit(
-                self._async_start_load_kv_single_request,
-                request,
-                kvcaches,
-                is_last
-            )
+            if self.config.remote_serde == "kvcodec":
+                # 提交任务到线程池
+                self._executor.submit(
+                    self._async_start_load_kv_single_request,
+                    request,
+                    kvcaches,
+                    is_last
+                )
+            else:
+                # Cachegen is not supported for async loading
+                self._async_start_load_kv_single_request(
+                    request,
+                    kvcaches,
+                    is_last
+                )
     
     def _async_start_load_kv_single_request(
         self, 

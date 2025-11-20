@@ -105,7 +105,7 @@ def cuda_extension() -> tuple[list, dict]:
             sources=cuda_sources,
             include_dirs=[deepstream_inc],
             library_dirs=[deepstream_lib],
-            libraries=["nvbufsurface"],
+            libraries=["nvbufsurface", "nvbufsurftransform"],
             extra_compile_args={
                 "cxx": [flag_cxx_abi, "-O3", "-DNDEBUG", *gst_cflags],
                 "nvcc": [flag_cxx_abi, "-O3", "-DNDEBUG"],

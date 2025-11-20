@@ -266,6 +266,66 @@ __global__ void load_and_reshape_multi_layer_kernel_unilateral(
   }
 }
 
+/*
+ * 稀疏帧KV传输kernel：处理视频解码中每帧token不连续的场景
+ * frame_kv: [num_layers, 2, length, scalars_per_token]
+ * token_indices: [length] - 当前帧token在序列中的位置
+ * slot_mapping: [seq_len] - 完整的slot映射
+ * 
+ * Grid: (length, num_layers, 2)  -- length个token, num_layers层, K/V两个
+ */
+template <typename scalar_t>
+__global__ void sparse_frame_kv_transfer_kernel(
+    scalar_t* __restrict__ frame_kv,              // [num_layers, 2, length, scalars_per_token]
+    const int64_t* __restrict__ token_indices,    // [length]
+    scalar_t** __restrict__ paged_buffer_ptrs,    // [num_layers]
+    const int64_t* __restrict__ slot_mapping,     // [seq_len]
+    const int scalars_per_token, 
+    const int length, 
+    const int num_layers,
+    const int page_buffer_size) {
+  
+  const int frame_token_id = blockIdx.x;  // 当前帧中的第几个token (0 到 length-1)
+  const int layer_id = blockIdx.y;        // 层ID
+  const int k_or_v = blockIdx.z;          // 0=K, 1=V
+  const int tid = threadIdx.x;
+  const int num_threads = blockDim.x;
+
+  // 获取这个token在序列中的真实位置
+  const int64_t seq_token_idx = token_indices[frame_token_id];
+  
+  // 通过slot_mapping获取paged memory中的slot位置
+  const int64_t slot_idx = slot_mapping[seq_token_idx];
+  
+  // 获取当前层的page buffer指针
+  int64_t* paged_buffer_ptr = paged_buffer_ptrs[layer_id];
+
+  if (slot_idx < 0) {
+    return;  // 跳过无效的slot
+  }
+
+  // frame_kv的偏移计算: [num_layers, 2, length, scalars_per_token]
+  // offset = layer_id * (2 * length * scalars_per_token) + 
+  //          k_or_v * (length * scalars_per_token) + 
+  //          frame_token_id * scalars_per_token + i
+  const int64_t frame_kv_base = 
+      layer_id * (2 * length * scalars_per_token) + 
+      k_or_v * (length * scalars_per_token) + 
+      frame_token_id * scalars_per_token;
+
+  // 拷贝数据：从frame_kv传输到paged memory
+  for (int i = tid; i < scalars_per_token; i += num_threads) {
+    const int64_t frame_kv_offset = frame_kv_base + i;
+    
+    // paged memory的偏移 (与load_and_reshape_multi_layer_kernel中一致)
+    const int64_t paged_offset = page_buffer_offset(
+        k_or_v, slot_idx, i, scalars_per_token, page_buffer_size);
+    
+    // 传输数据到paged memory
+    paged_buffer_ptr[paged_offset] = frame_kv[frame_kv_offset];
+  }
+}
+
 }  // namespace lmc
 
 template <typename T, typename TENSOR_TYPE>
@@ -626,4 +686,60 @@ void reshape_and_cache_back_flash(
       key_value_ptr, key_cache_ptr, value_cache_ptr, slot_mapping_ptr,
       block_stride_in_64bit, key_value_stride, num_heads, head_size_in_64bit,
       block_size, key_layer_offset, value_layer_offset);
+}
+
+/**
+ * 稀疏帧KV传输：用于视频解码中每帧token不连续的场景
+ * 
+ * @param frame_kv: [num_layers, 2, length, num_heads*head_size] 当前帧的KV数据
+ * @param token_indices: [length] 这些token在序列中的位置
+ * @param key_value_ptrs: [num_layers] 每层的page buffer指针
+ * @param slot_mapping: [seq_len] 完整的slot映射
+ * @param paged_memory_device: paged memory所在的设备
+ * @param page_buffer_size: page buffer的大小
+ */
+void sparse_frame_kv_transfer(
+    torch::Tensor& frame_kv,
+    const torch::Tensor& token_indices,
+    const torch::Tensor& key_value_ptrs,
+    const torch::Tensor& slot_mapping,
+    const torch::Device& paged_memory_device,
+    const int page_buffer_size) {
+  
+  // 获取kernel指针
+  int64_t* frame_kv_ptr = get_kernel_ptr<int64_t, torch::Tensor>(frame_kv);
+  const int64_t* token_indices_ptr = 
+      get_kernel_ptr<const int64_t, const torch::Tensor>(token_indices);
+  int64_t** page_buffer_ptrs = 
+      get_kernel_ptr<int64_t*, const torch::Tensor>(key_value_ptrs);
+  const int64_t* slot_mapping_ptr = 
+      get_kernel_ptr<const int64_t, const torch::Tensor>(slot_mapping);
+
+  // 获取维度信息
+  int num_layers = frame_kv.size(0);
+  int length = frame_kv.size(2);  // 当前帧的token数
+  int num_origin_elements = frame_kv.size(3);  // num_heads * head_size
+  int elements_per_qword = 8 / frame_kv.element_size();
+  int num_qwords = num_origin_elements / elements_per_qword;
+
+  // Grid: (length, num_layers, 2) -- 每个token、每层、K/V
+  dim3 grid(length, num_layers, 2);
+  dim3 block(std::min(num_qwords, 128));
+
+  const at::cuda::OptionalCUDAGuard device_guard(paged_memory_device);
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  // 调用kernel
+  lmc::sparse_frame_kv_transfer_kernel<int64_t>
+      <<<grid, block, 0, stream>>>(
+          frame_kv_ptr, 
+          token_indices_ptr,
+          page_buffer_ptrs, 
+          slot_mapping_ptr, 
+          num_qwords, 
+          length,
+          num_layers, 
+          page_buffer_size);
+  
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

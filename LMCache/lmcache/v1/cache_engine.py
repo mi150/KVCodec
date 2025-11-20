@@ -171,9 +171,44 @@ class LMCacheEngine:
         )
         logger.info(f"Created KVCodec thread pool with max_workers={self.kvcodec_max_workers}")
 
+        # Liang: 初始化serializer/deserializer缓存（仅在初始化时执行一次）
+        # 优先使用RemoteBackend中已经创建好的serializer/deserializer，避免重复初始化
+        self._serializer_cache = {}
+        self._deserializer_cache = {}
+        
+        # 从RemoteBackend获取已创建的serializer/deserializer
+        remote_backend = self.storage_manager.storage_backends.get("RemoteBackend")
+        if remote_backend is not None and hasattr(remote_backend, 'deserializer'):
+            # 直接使用RemoteBackend中已经创建的serializer/deserializer
+            if self.config.remote_serde is not None:
+                self._serializer_cache[self.config.remote_serde] = remote_backend.serializer
+                self._deserializer_cache[self.config.remote_serde] = remote_backend.deserializer
+                logger.info(f"Using serializer/deserializer from RemoteBackend for method: {self.config.remote_serde}")
+        
+        # 为了向后兼容，保留remote_deserializer属性
+        self.remote_deserializer = self._deserializer_cache.get(self.config.remote_serde) if self.config.remote_serde else None
+
         gc.collect()
         if not config.py_enable_gc:
             gc.disable()
+
+    def _get_serializer(self, method: str):
+        """获取指定method的serializer，如果不存在则创建并缓存"""
+        if method not in self._serializer_cache:
+            from lmcache.v1.storage_backend.naive_serde import CreateSerde
+            serializer, _ = CreateSerde(method, self.metadata, self.config)
+            self._serializer_cache[method] = serializer
+            logger.info(f"Created and cached serializer for method: {method}")
+        return self._serializer_cache[method]
+    
+    def _get_deserializer(self, method: str):
+        """获取指定method的deserializer，如果不存在则创建并缓存"""
+        if method not in self._deserializer_cache:
+            from lmcache.v1.storage_backend.naive_serde import CreateSerde
+            _, deserializer = CreateSerde(method, self.metadata, self.config)
+            self._deserializer_cache[method] = deserializer
+            logger.info(f"Created and cached deserializer for method: {method}")
+        return self._deserializer_cache[method]
 
     def post_init(self, **kwargs) -> None:
         if "async_lookup_server" in kwargs:
@@ -632,11 +667,10 @@ class LMCacheEngine:
             return ret_mask
 
         # Step 2: Get deserializer to decode layers
-        # First Party
-        from lmcache.v1.storage_backend.naive_serde import CreateSerde
-        
-        assert self.config.remote_serde is not None
-        _, deserializer = CreateSerde(self.config.remote_serde, self.metadata, self.config)
+        # Liang: 使用在__init__中初始化的deserializer，避免每次调用都重新创建
+        assert self.remote_deserializer is not None, \
+            "remote_deserializer should be initialized in __init__ when remote_serde is set"
+        deserializer = self.remote_deserializer
         
         # Step 3: Define background worker for layerwise decoding and transfer
         def _layerwise_load_worker():
@@ -682,10 +716,11 @@ class LMCacheEngine:
                             # 从 BytesBufferMemoryObj 获取序列化的 bytes 数据
                             serialized_data = memory_obj.raw_data
         
-                            # 反序列化得到视频列表和 tensor shape
-                            videos_bytes, tensor_shape = deserializer._deserialize_videos_with_metadata(serialized_data)
-                            all_reordered_chunks.append((key, videos_bytes, tensor_shape, start, end))
-                            logger.info(f"Successfully fetched serialized data for {len(memory_objs)} from {start} to {end} keys")
+                            # 反序列化得到视频列表、tensor shape 和 max tensors
+                            videos_bytes, tensor_shape, max_key_tensor, max_value_tensor = deserializer._deserialize_videos_with_metadata(serialized_data)
+                            all_reordered_chunks.append((key, videos_bytes, tensor_shape, max_key_tensor, max_value_tensor, start, end))
+                            logger.info(f"Successfully fetched serialized data for {len(memory_objs)} from {start} to {end} keys, "
+                                       f"max_key.shape={max_key_tensor.shape}, max_value.shape={max_value_tensor.shape}")
                 
                 t_fetch_end = time.perf_counter()
                 logger.info(f"[PROFILE] All data fetched at once, cost {(t_fetch_end - t_fetch_start) * 1000:.2f} ms")
@@ -708,42 +743,84 @@ class LMCacheEngine:
 
                         # Decode this video (these layers) for all chunks
                         t_decode_start = time.perf_counter()
-                        for chunk_idx, (key, videos_bytes, tensor_shape, start, end) in enumerate(reordered_chunks):
-                            # Deserialize only the layers in this video
+                        
+                        # 准备直接解码到paged memory的参数
+                        kv_cache_pointers = self.gpu_connector._initialize_pointers(
+                            self.gpu_connector.kvcaches
+                        )
+                        page_buffer_size = self.gpu_connector.page_buffer_size
+                        
+                        for chunk_idx, (key, videos_bytes, tensor_shape, max_key_tensor, max_value_tensor, start, end) in enumerate(reordered_chunks):
+                            # 获取当前chunk的slot_mapping
+                            slot_mapping = kwargs.get('slot_mapping', None)
+                            if slot_mapping is None:
+                                logger.error("slot_mapping not found in kwargs")
+                                raise ValueError("slot_mapping is required for direct decoding")
+                            
+                            # 提取当前视频对应层的 max tensors
+                            # max_key_tensor 和 max_value_tensor 的形状是 [num_layers] (每层一个全局最大值)
+                            # 需要切片出当前视频对应的层
+                            max_key_for_video = max_key_tensor[start_layer:end_layer]
+                            max_value_for_video = max_value_tensor[start_layer:end_layer]
+                            
+                            logger.debug(f"Passing max tensors to deserialize: "
+                                        f"max_key shape={max_key_for_video.shape}, "
+                                        f"max_value shape={max_value_for_video.shape}, "
+                                        f"layers {start_layer}-{end_layer}")
+                            
+                            # Deserialize and directly decode to paged memory
+                            # 新方法：直接解码到paged memory，无需中间buffer，节省显存
                             decoded_mem_obj = deserializer.deserialize(
                                 videos_bytes[video_idx],
                                 tensor_shape,
                                 layer_start_idx=start_layer,
                                 req_id=req_id,
-                                deserialize_signal=deserialize_signal
+                                deserialize_signal=deserialize_signal,
+                                kv_cache_pointers=kv_cache_pointers,
+                                slot_mapping=slot_mapping[start:end],
+                                page_buffer_size=page_buffer_size,
+                                max_key_tensor=max_key_for_video,
+                                max_value_tensor=max_value_for_video
                             )
 
-                            # Transfer decoded layers to GPU
-                            # The decoded_mem_obj contains the full tensor, but we only care about
-                            # the layers we just decoded
-                            for layer_id in range(start_layer, end_layer):
-                                self.gpu_connector.to_gpu(
-                                    decoded_mem_obj,
-                                    start,
-                                    end,
-                                    layer_id=layer_id,
-                                    **kwargs
-                                )
+                            # 如果decoded_mem_obj为None，说明使用了直接解码，数据已在paged memory中
+                            if decoded_mem_obj is None:
+                                # 直接解码模式：数据已经在paged memory中
+                                # 只需要设置layer ready信号
+                                for layer_id in range(start_layer, end_layer):
+                                    # Set signal after this layer is decoded to GPU
+                                    if deserialize_signal is not None and req_id is not None:
+                                        deserialize_signal.set_layer_ready(req_id, layer_id)
+                                        # logger.info(f"[PIPELINE] Layer {layer_id} ready on GPU (direct decode) for request {req_id}")
+                                    
+                                    # After first layer of first chunk, trigger callback
+                                    if (layer_id == 0 and chunk_idx == 0 and 
+                                        first_layer_callback is not None and req_id is not None):
+                                        first_layer_callback(req_id)
+                            else:
+                                # 原方法：需要传输到GPU（向后兼容）
+                                for layer_id in range(start_layer, end_layer):
+                                    self.gpu_connector.to_gpu(
+                                        decoded_mem_obj,
+                                        start,
+                                        end,
+                                        layer_id=layer_id,
+                                        **kwargs
+                                    )
+                                    
+                                    # Set signal after this layer is transferred to GPU
+                                    if deserialize_signal is not None and req_id is not None:
+                                        deserialize_signal.set_layer_ready(req_id, layer_id)
+                                        # logger.info(f"[PIPELINE] Layer {layer_id} ready on GPU for request {req_id}")
+                                    
+                                    # After first layer of first chunk, trigger callback
+                                    if (layer_id == 0 and chunk_idx == 0 and 
+                                        first_layer_callback is not None and req_id is not None):
+                                        first_layer_callback(req_id)
                                 
-                                # Set signal after this layer is transferred to GPU
-                                # This allows inference to start immediately for this layer
-                                if deserialize_signal is not None and req_id is not None:
-                                    deserialize_signal.set_layer_ready(req_id, layer_id)
-                                    # logger.info(f"[PIPELINE] Layer {layer_id} ready on GPU for request {req_id}")
-                                
-                                # After first layer of first chunk, trigger callback
-                                if (layer_id == 0 and chunk_idx == 0 and 
-                                    first_layer_callback is not None and req_id is not None):
-                                    first_layer_callback(req_id)
-                            
-                            # Clean up the decoded memory object
-                            if hasattr(decoded_mem_obj, 'ref_count_down'):
-                                decoded_mem_obj.ref_count_down()
+                                # Clean up the decoded memory object
+                                if hasattr(decoded_mem_obj, 'ref_count_down'):
+                                    decoded_mem_obj.ref_count_down()
                         
                         # logger.info(f"Video {video_idx} processing completed")
                         
@@ -804,6 +881,7 @@ class LMCacheEngine:
                 from vllm.forward_context import set_signal_for_layer, set_request_id
                 set_signal_for_layer(None)
                 set_request_id(None)
+                logger.info(f"[PIPELINE] Cleaned up pipeline signal and request_id for request {req_id}")
         
         # Step 4: Start background thread
         worker_thread = threading.Thread(
@@ -1158,10 +1236,8 @@ class LMCacheEngine:
             logger.warning(f"Unsupported compression method: {method}.")
             return 0
 
-        # First Party
-        from lmcache.v1.storage_backend.naive_serde import CreateSerde
-
-        serializer, _ = CreateSerde(method, self.metadata, self.config)
+        # Liang: 使用缓存的serializer，避免重复创建
+        serializer = self._get_serializer(method)
 
         num_tokens = self.lookup(
             tokens,
@@ -1214,10 +1290,8 @@ class LMCacheEngine:
             logger.warning(f"Unsupported decompression method: {method}.")
             return 0
 
-        # First Party
-        from lmcache.v1.storage_backend.naive_serde import CreateSerde
-
-        _, deserializer = CreateSerde(method, self.metadata, self.config)
+        # Liang: 使用缓存的deserializer，避免重复创建
+        deserializer = self._get_deserializer(method)
 
         num_tokens = self.lookup(
             tokens,

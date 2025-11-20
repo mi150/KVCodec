@@ -28,6 +28,9 @@ class BandwidthSimulator:
     """
     带宽模拟器，用于模拟不同网络条件下的数据传输
     支持设置不同的带宽限制（以字节/秒为单位）
+    
+    注意：这是真实带宽限制的模拟，不使用 token bucket，
+    因为真实网络带宽不会因为之前没有传输而允许突发流量。
     """
     def __init__(self, bandwidth_bytes_per_sec: Optional[float] = None):
         """
@@ -39,9 +42,6 @@ class BandwidthSimulator:
                      None = 无限制
         """
         self.bandwidth_bytes_per_sec = bandwidth_bytes_per_sec
-        self.last_transfer_time = time.time()
-        self.token_bucket = 0.0  # 当前可用的字节数
-        self.max_bucket_size = bandwidth_bytes_per_sec * 2 if bandwidth_bytes_per_sec else float('inf')
         
         if bandwidth_bytes_per_sec:
             logger.info(f"带宽限制器已启用: {bandwidth_bytes_per_sec / (1024*1024):.2f} MB/s")
@@ -52,28 +52,17 @@ class BandwidthSimulator:
         """
         根据带宽限制添加延迟
         
+        模拟真实网络传输：传输 num_bytes 字节需要等待 num_bytes / bandwidth 秒
+        
         Args:
             num_bytes: 要传输的字节数
         """
-        if self.bandwidth_bytes_per_sec is None:
-            return  # 无限制，直接返回
+        if self.bandwidth_bytes_per_sec is None or num_bytes == 0:
+            return  # 无限制或无数据，直接返回
         
-        current_time = time.time()
-        time_elapsed = current_time - self.last_transfer_time
-        
-        # 补充 token bucket（根据经过的时间）
-        self.token_bucket += time_elapsed * self.bandwidth_bytes_per_sec
-        self.token_bucket = min(self.token_bucket, self.max_bucket_size)
-        
-        # 如果可用字节数不足，需要等待
-        if self.token_bucket < num_bytes:
-            wait_time = (num_bytes - self.token_bucket) / self.bandwidth_bytes_per_sec
-            await asyncio.sleep(wait_time)
-            self.token_bucket = 0
-        else:
-            self.token_bucket -= num_bytes
-        
-        self.last_transfer_time = time.time()
+        # 计算传输这些数据需要的时间
+        wait_time = num_bytes / self.bandwidth_bytes_per_sec
+        await asyncio.sleep(wait_time)
     
     def set_bandwidth(self, bandwidth_bytes_per_sec: Optional[float]):
         """
@@ -83,7 +72,6 @@ class BandwidthSimulator:
             bandwidth_bytes_per_sec: 新的带宽限制（字节/秒）
         """
         self.bandwidth_bytes_per_sec = bandwidth_bytes_per_sec
-        self.max_bucket_size = bandwidth_bytes_per_sec * 2 if bandwidth_bytes_per_sec else float('inf')
         if bandwidth_bytes_per_sec:
             logger.info(f"带宽限制已更新为: {bandwidth_bytes_per_sec / (1024*1024):.2f} MB/s")
         else:
@@ -99,7 +87,7 @@ class LMCServerConnector(RemoteConnector):
         port: int,
         loop: asyncio.AbstractEventLoop,
         local_cpu_backend: LocalCPUBackend,
-        bandwidth_limit_mbps: Optional[float] = 10**4,  # 带宽限制（MB/s）
+        bandwidth_limit_mbps: Optional[float] = 128,  # 带宽限制（MB/s）
     ):
         # NOTE(Jiayi): According to Python documentation:
         # https://docs.python.org/3/library/asyncio-eventloop.html
@@ -152,8 +140,8 @@ class LMCServerConnector(RemoteConnector):
             received += num_bytes
             
             # 应用带宽限制
-            # await self.bandwidth_simulator.throttle(num_bytes)
-        logger.info(f"Received all data time is: {time.time() - start_time:.2f} seconds")
+            await self.bandwidth_simulator.throttle(num_bytes)
+        logger.info(f"Received all data time is: {received} bytes, {time.time() - start_time:.2f} seconds")
         return memory_obj
 
     async def exists(self, key: CacheEngineKey) -> bool:
@@ -219,8 +207,6 @@ class LMCServerConnector(RemoteConnector):
                 chunk = kv_bytes[total_sent:end]
                 await self.loop.sock_sendall(self.client_socket, chunk)
                 
-                # 应用带宽限制
-                await self.bandwidth_simulator.throttle(len(chunk))
                 total_sent = end
 
     # TODO(Jiayi): This should be an async function
@@ -243,12 +229,11 @@ class LMCServerConnector(RemoteConnector):
             )
 
             data = self.client_socket.recv(ServerMetaMessage.packlength())
+            
+            meta = ServerMetaMessage.deserialize(data)
+            if meta.code != ServerReturnCode.SUCCESS:
+                return None
 
-        meta = ServerMetaMessage.deserialize(data)
-        if meta.code != ServerReturnCode.SUCCESS:
-            return None
-
-        async with self.async_socket_lock:
             memory_obj = await self.receive_all(meta)
 
         return memory_obj

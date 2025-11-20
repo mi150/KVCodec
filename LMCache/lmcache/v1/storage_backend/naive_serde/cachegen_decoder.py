@@ -122,7 +122,7 @@ class CacheGenDeserializer(Deserializer):
                 )  # [nlayers, 2, ntokens, num_heads, head_size]
             case _:
                 raise RuntimeError("Unknown format %s" % self.fmt)
-        logger.info(f"DEBUG: CacheGenDeserializer: kv_chunk.shape={kv_chunk.shape}, dtype={kv_chunk.dtype}, numel={kv_chunk.numel()}, element_size={kv_chunk.element_size()}")
+                
         memory_obj = TensorMemoryObj(
             raw_data=kv_chunk,
             metadata=MemoryObjMetadata(
