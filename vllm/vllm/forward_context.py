@@ -394,12 +394,12 @@ def should_wait_for_deserialize(batch_request_ids: Optional[list[str]] = None) -
     
     # If no request is being deserialized, no need to wait
     if deserialize_req_id is None:
-        logger.info(f"[PIPELINE] No request ID, no need to wait")
+        # logger.info(f"[PIPELINE] No request ID, no need to wait")
         return False
     
     # If signal is not set, no need to wait
     if get_signal_for_layer() is None:
-        logger.info(f"[PIPELINE] No signal for layer, no need to wait")
+        # logger.info(f"[PIPELINE] No signal for layer, no need to wait")
         return False
     
     # If batch_request_ids is not provided, try to extract from forward_context
@@ -416,7 +416,7 @@ def should_wait_for_deserialize(batch_request_ids: Optional[list[str]] = None) -
                 for metadata in attn_metadata.values():
                     if hasattr(metadata, 'request_ids'):
                         batch_request_ids = metadata.request_ids
-                        logger.info(f"[PIPELINE] Extracted batch request IDs: {batch_request_ids}")
+                        # logger.info(f"[PIPELINE] Extracted batch request IDs: {batch_request_ids}")
                         break
             # For v0 attention backends, attn_metadata is a single object
             elif hasattr(attn_metadata, 'request_ids'):
@@ -424,10 +424,10 @@ def should_wait_for_deserialize(batch_request_ids: Optional[list[str]] = None) -
             
             # If we still can't extract, fall back to conservative behavior
             if batch_request_ids is None:
-                logger.info(
-                    "[PIPELINE] Cannot extract batch request IDs, "
-                    "assuming single-request batch needs to wait"
-                )
+                # logger.info(
+                #     "[PIPELINE] Cannot extract batch request IDs, "
+                #     "assuming single-request batch needs to wait"
+                # )
                 return True
                 
         except Exception as e:

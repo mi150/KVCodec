@@ -67,6 +67,12 @@ class KVCodecDeserializer(Deserializer):
         _ensure_gst_init()
         # 存储metadata用于获取worker信息
         self.metadata = metadata
+        
+        # 从 kv_shape 中提取 num_heads 和 head_size
+        # kv_shape = (num_layer, 2, chunk_size, num_kv_head, head_size)
+        self.num_heads = metadata.kv_shape[3]
+        self.head_size = metadata.kv_shape[4]
+        logger.info(f"KVCodecDeserializer: num_heads={self.num_heads}, head_size={self.head_size}")
 
     def make_key_bins(self, config: KVCodecConfig) -> torch.Tensor:
         ret = torch.zeros(config.nlayers)
@@ -187,7 +193,7 @@ class KVCodecDeserializer(Deserializer):
                 # 将 max tensors 移到正确的 GPU
                 max_key_gpu = max_key_tensor.to(f'cuda:{gpu_id}')
                 max_value_gpu = max_value_tensor.to(f'cuda:{gpu_id}')
-                
+
                 c_ops.decode_video_to_paged_memory_cpp(
                     temp_video_path,
                     kv_cache_pointers,
@@ -196,8 +202,8 @@ class KVCodecDeserializer(Deserializer):
                     int(end),
                     int(num_tokens),
                     int(gpu_id),
-                    int(32),  # num_heads
-                    int(128),  # head_size
+                    int(self.num_heads),  # 从 metadata 获取
+                    int(self.head_size),  # 从 metadata 获取
                     int(page_buffer_size),
                     max_key_gpu,    # 传递 max_key_tensor
                     max_value_gpu   # 传递 max_value_tensor
@@ -212,8 +218,8 @@ class KVCodecDeserializer(Deserializer):
                     int(end),
                     int(num_tokens),
                     int(gpu_id),
-                    int(32),  # num_heads
-                    int(128),  # head_size
+                    int(self.num_heads),  # 从 metadata 获取
+                    int(self.head_size),  # 从 metadata 获取
                     int(page_buffer_size)
                 )
             
@@ -278,13 +284,6 @@ class KVCodecDeserializer(Deserializer):
         temp_file_path = None  # 记录临时文件路径
         _, num_layers, num_tokens, num_heads, head_size = tensor_shape
         
-        # 记录接收到的 max tensors 信息
-        if max_key_tensor is not None and max_value_tensor is not None:
-            logger.info(f"Deserialize received max tensors: "
-                       f"max_key.shape={max_key_tensor.shape}, "
-                       f"max_value.shape={max_value_tensor.shape}")
-        else:
-            logger.warning("Deserialize called without max tensors - quantization may not work correctly")
 
         try:    
             # 确定要解码的层范围
@@ -298,6 +297,7 @@ class KVCodecDeserializer(Deserializer):
                 end = num_layers
             
             # 直接解码到paged memory
+            slot_mapping = slot_mapping.to(f'cuda:{gpu_id}')
             temp_file_path = self._decode_single_video_task(
                 video_bytes, st, end, num_tokens, gpu_id,
                 kv_cache_pointers=kv_cache_pointers,

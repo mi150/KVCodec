@@ -100,13 +100,13 @@ def _wait_for_layer_deserialization(layer_idx: int, need_wait: bool) -> bool:
         return True
     
     # This blocking call only executes in eager mode (not during compilation)
-    logger.info(f"[PIPELINE] Current batch contains request {request_id}, waiting for layer {layer_idx}")
+    # logger.info(f"[PIPELINE] Current batch contains request {request_id}, waiting for layer {layer_idx}")
     is_ready = deserialize_signal.wait_layer_ready(
         request_id, 
         layer_idx, 
         timeout=60.0
     )
-    logger.info(f"[PIPELINE] Layer {layer_idx} wait result: is_ready={is_ready}")
+    # logger.info(f"[PIPELINE] Layer {layer_idx} wait result: is_ready={is_ready}")
     return is_ready
 
 

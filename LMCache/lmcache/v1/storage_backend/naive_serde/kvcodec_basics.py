@@ -111,11 +111,17 @@ class KVCodecConfig:
         
         配置说明：
         - family_7b/8b (32层): 
-            Key: [0-10: 32bins], [10-32: 16bins]
-            Value: [0-2: 32bins], [2-32: 16bins]
+            Key: [0-10: 32bins], [10-15: 16bins], [15-32: 16bins]
+            Value: [0-2: 32bins], [2-10: 16bins], [10-32: 16bins]
         - family_9b (40层):
             Key: [0-10: 32bins], [10-40: 16bins]
             Value: [0-2: 32bins], [2-40: 16bins]
+        - family_34b (60层, Yi-34B-200K):
+            Key: [0-10: 32bins], [10-20: 16bins], [20-60: 16bins]
+            Value: [0-3: 32bins], [3-15: 16bins], [15-60: 16bins]
+        - family_70b (80层, Llama-3.3-70B):
+            Key: [0-15: 32bins], [15-30: 16bins], [30-80: 16bins]
+            Value: [0-5: 32bins], [5-25: 16bins], [25-80: 16bins]
         """
         family_7b = [
             "mistralai/Mistral-7B-Instruct-v0.2",
@@ -125,6 +131,8 @@ class KVCodecConfig:
         ]
         family_8b = ["meta-llama/Llama-3.1-8B-Instruct"]
         family_9b = ["THUDM/glm-4-9b-chat"]
+        family_34b = ["01-ai/Yi-34B-200K"]  # Yi-34B has 60 layers
+        family_70b = ["meta-llama/Llama-3.3-70B-Instruct"]
         
         if model_name in family_7b or model_name in family_8b or model_name == "test_model":
             # 32层模型三层量化配置：
@@ -150,7 +158,6 @@ class KVCodecConfig:
                     third_bins=16,
                 ),
             )
-        # TODO(Jiayi): needs tuning for better quality
         elif model_name in family_9b:
             # 40层模型：Key [0-10: 32bins, 10-40: 16bins], Value [0-2: 32bins, 2-40: 16bins]
             return KVCodecConfig(
@@ -167,6 +174,54 @@ class KVCodecConfig:
                     first_layers=2,
                     second_layers=40,
                     third_layers=40,  # 与 second_layers 相同，不生成第三层
+                    first_bins=32,
+                    second_bins=16,
+                    third_bins=16,
+                ),
+            )
+        elif model_name in family_34b:
+            # 60层模型（Yi-34B-200K）三层量化配置：
+            # Key: [0-10: 32bins], [10-20: 16bins], [20-60: 16bins]
+            # Value: [0-3: 32bins], [3-15: 16bins], [15-60: 16bins]
+            logger.info(f"KVCodecConfig: {model_name} (34B model with 60 layers)")
+            return KVCodecConfig(
+                nlayers=60,
+                kspecs=QuantizationSpec.from_layered_config(
+                    first_layers=10,
+                    second_layers=20,
+                    third_layers=60,  # 第三层覆盖到所有层
+                    first_bins=32,
+                    second_bins=16,
+                    third_bins=16,
+                ),
+                vspecs=QuantizationSpec.from_layered_config(
+                    first_layers=3,
+                    second_layers=15,
+                    third_layers=60,  # 第三层覆盖到所有层
+                    first_bins=32,
+                    second_bins=16,
+                    third_bins=16,
+                ),
+            )
+        elif model_name in family_70b:
+            # 80层模型（Llama-3.3-70B）三层量化配置：
+            # Key: [0-15: 32bins], [15-30: 16bins], [30-80: 16bins]
+            # Value: [0-5: 32bins], [5-25: 16bins], [25-80: 16bins]
+            logger.info(f"KVCodecConfig: {model_name} (70B model with 80 layers)")
+            return KVCodecConfig(
+                nlayers=80,
+                kspecs=QuantizationSpec.from_layered_config(
+                    first_layers=10,
+                    second_layers=15,
+                    third_layers=80,  # 第三层覆盖到所有层
+                    first_bins=32,
+                    second_bins=16,
+                    third_bins=16,
+                ),
+                vspecs=QuantizationSpec.from_layered_config(
+                    first_layers=2,
+                    second_layers=10,
+                    third_layers=80,  # 第三层覆盖到所有层
                     first_bins=32,
                     second_bins=16,
                     third_bins=16,

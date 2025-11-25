@@ -20,15 +20,24 @@ logger = init_logger(__name__)
 
 
 class KVCodecSerializer(Serializer):
-    def __init__(self, config: LMCacheEngineConfig, metadata: LMCacheEngineMetadata, dummy: bool = False):
+    def __init__(self, config: LMCacheEngineConfig, metadata: LMCacheEngineMetadata):
+        # import traceback
+        # stack = traceback.format_stack()
+        # logger.info("init Stack trace:\n" + "".join(stack))
         self.cachegen_config = KVCodecConfig.from_model_name(metadata.model_name)
         self.chunk_size = config.chunk_size
         self.fmt = metadata.fmt
         self.key_bins = self.make_key_bins(self.cachegen_config)
         self.value_bins = self.make_value_bins(self.cachegen_config)
-        self.dummy = dummy  # Jinghan: 添加 dummy 参数
+        # self.dummy = config.dummy  # Jinghan: 添加 dummy 参数
+        self.dummy = False
 
         self.kv_shape = metadata.kv_shape
+        # 从 kv_shape 中提取 num_heads 和 head_size
+        # kv_shape = (num_layer, 2, chunk_size, num_kv_head, head_size)
+        self.num_heads = metadata.kv_shape[3]
+        self.head_size = metadata.kv_shape[4]
+        logger.info(f"KVCodecSerializer: num_heads={self.num_heads}, head_size={self.head_size}")
 
     def make_key_bins(self, config: KVCodecConfig) -> torch.Tensor:
         ret = torch.zeros(config.nlayers)
@@ -203,24 +212,23 @@ class KVCodecSerializer(Serializer):
         # Jinghan: 根据输入长度返回预编码的视频字节流
         
         logger.info(f"DUMMY MODE: Using preencoded videos for seq_len={seq_len}")
-        
+        video_path = ''
         # 基于序列长度的 switch 逻辑
-        if seq_len <= 1000:
-            # 长度 <= 1000 的预编码视频
-            return "path/to/preencoded_video_1000.mp4"
-        elif seq_len <= 2000:
-            # 长度 <= 2000 的预编码视频
-            return "path/to/preencoded_video_2000.mp4"
-        elif seq_len <= 4000:
-            # 长度 <= 4000 的预编码视频
-            return "path/to/preencoded_video_4000.mp4"
-        elif seq_len <= 8000:
-            # 长度 <= 8000 的预编码视频
-            return "path/to/preencoded_video_8000.mp4"
+        if seq_len <= 10000:
+            video_path = "path/to/preencoded_video_10000.mp4"
+        elif seq_len <= 20000:
+            video_path = "path/to/preencoded_video_20000.mp4"
+        elif seq_len <= 40000:
+            video_path = "path/to/preencoded_video_40000.mp4"
+        elif seq_len <= 80000:
+            video_path = "path/to/preencoded_video_80000.mp4"
         else:
             # 默认使用最大长度的预编码视频
-            logger.warning(f"DUMMY MODE: Unsupported seq_len={seq_len}, using default 8000")
-            return "path/to/preencoded_video_8000.mp4"
+            logger.warning(f"DUMMY MODE: Unsupported seq_len={seq_len}, using default 80000")
+            video_path = "path/to/preencoded_video_80000.mp4"
+        with open(video_path, 'rb') as f:
+            video_bytes = f.read()
+        return video_bytes
 
     def compress_tensor_to_h265_lossless(self, tensor, output_video_path, layer, fps=32, qp=0):
         
@@ -344,9 +352,22 @@ class KVCodecSerializer(Serializer):
         tensor = tensor_chunks.permute(0, 2, 3, 1, 4)  # (3, chunk_length, head_num, 10, 128)
         tensor = tensor.contiguous().view(batch_size, chunk_length, head_num, 10 * feature_dim)  # (3, chunk_length, head_num, 1280)
         
-        # 在head_num维度上进行拼接，直到达到1600
+        # 在head_num维度上进行拼接，直到达到目标维度
+        # 动态调整 target_head_dim 以适应不同的 head_num（特别是 TP 模式）
         current_head_dim = head_num
-        target_head_dim = 1600
+        
+        # 限制 repeat_times 的最大值以避免数值问题
+        # - head_num=32: target=1600 (repeat 50 times)
+        # - head_num=8:  target=1600 (repeat 200 times) 
+        # - head_num=2:  target=400  (repeat 200 times) <- 修正
+        MAX_REPEAT_TIMES = 200
+        if current_head_dim >= 8:
+            target_head_dim = 1600  # 保持原有行为
+        else:
+            target_head_dim = current_head_dim * MAX_REPEAT_TIMES
+        
+        logger.info(f"reshape: head_num={head_num}, current_head_dim={current_head_dim}, "
+                   f"target_head_dim={target_head_dim}, tensor.shape={tensor.shape}")
         
         if current_head_dim < target_head_dim:
             # 计算需要重复的次数
