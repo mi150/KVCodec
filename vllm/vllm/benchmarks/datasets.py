@@ -60,6 +60,7 @@ try:
 except ImportError:
     from argparse import ArgumentParser as FlexibleArgumentParser
 
+import time
 logger = logging.getLogger(__name__)
 
 # -----------------------------------------------------------------------------
@@ -445,7 +446,7 @@ class RandomDataset(BenchmarkDataset):
                     prompt=prompt,
                     prompt_len=total_input_len,
                     expected_output_len=int(output_lens[i]),
-                    request_id=request_id_prefix + str(i),
+                    request_id=request_id_prefix + str(i) + "_" + str(int(time.time())),
                 )
             )
         # only used for embeddings benchmark.
@@ -553,15 +554,23 @@ class RandomDataset(BenchmarkDataset):
         To avoid uncontrolled change of the prompt length,
         the encoded sequence is truncated before being decode again.
         """
-        # Build the inner sequence by sampling sequentially from the vocab
-        inner_seq = ((offset + index + np.arange(input_len)) 
-                    % vocab_size).tolist()
-        token_sequence = prefix_token_ids + inner_seq
-
-        # Decode, then re-encode and truncate to preserve token count invariants
-        prompt = tokenizer.decode(token_sequence)
+        # Read the line from the JSONL file based on input_len
+        # jinghan: 修改读取数据逻辑：10k长度读第1行，20k长度读第2行，30k长度读第3行，以此类推
+        # random-input-len为10000时input_len为9999
+        jsonl_path = "/data/miliang/KV_Compression/exp_accuracy/LVEval/LVEval/dataset/hotpotwikiqa_mixup/hotpotwikiqa_mixup_256k.jsonl" #124行
+        line_number = (input_len + 9999) // 10000  # 例如: 9999->1, 19999->2, 29999->3 
+        with open(jsonl_path, 'r', encoding='utf-8') as f:
+            for i in range(line_number):
+                line = f.readline()
+                if not line: # 如果文件行数不够，循环回第一行
+                    f.seek(0)
+                    line = f.readline()
+            data = json.loads(line)
+        # Add input_len as prefix to the prompt
+        # 将 input_len 向下取整到最近的万位，例如20010->20000
+        prompt = f"{data}"
         total_input_len = prefix_len + int(input_len)
-
+        # Calculate total input length based on tokenized prompt
         re_encoded_sequence = tokenizer.encode(
             prompt, add_special_tokens=False)[:total_input_len]
         prompt = tokenizer.decode(re_encoded_sequence)

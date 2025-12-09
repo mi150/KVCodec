@@ -298,6 +298,7 @@ class KVCodecDeserializer(Deserializer):
             
             # 直接解码到paged memory
             slot_mapping = slot_mapping.to(f'cuda:{gpu_id}')
+            t1 = time.perf_counter()
             temp_file_path = self._decode_single_video_task(
                 video_bytes, st, end, num_tokens, gpu_id,
                 kv_cache_pointers=kv_cache_pointers,
@@ -306,7 +307,8 @@ class KVCodecDeserializer(Deserializer):
                 max_key_tensor=max_key_tensor,
                 max_value_tensor=max_value_tensor
             )
-            
+            t2 = time.perf_counter()
+            logger.info(f"Decode single video task takes {(t2 - t1) * 1000:.6f} msec")
             # Note: Signal setting moved to cache_engine.py after GPU transfer
             return None
             

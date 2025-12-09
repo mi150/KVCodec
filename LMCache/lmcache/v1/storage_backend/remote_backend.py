@@ -386,6 +386,12 @@ class RemoteBackend(StorageBackendInterface):
             f"Batched get takes {(t2 - t1) * 1000:.6f} msec, "
             f"deserialization takes {(t3 - t2) * 1000:.6f} msec"
         )
+         # 保存传输时间到文件
+        try:
+            with open("/data/miliang/vllm-10.2/LMCache/examples/cachegen/cachegen_ttft.txt", "a") as f:
+                f.write(f"Batched get takes {(t2 - t1) * 1000:.6f} msec\n")
+        except Exception as ex:
+            logger.warning(f"Failed to write transfer time to file: {ex}")
         assert len(decompressed_memory_objs) == len(keys), (
             f"keys length: {len(keys)}, "
             f"decompressed memory objs length: {len(decompressed_memory_objs)}"
@@ -474,7 +480,14 @@ class RemoteBackend(StorageBackendInterface):
 
         t2 = time.perf_counter()
         self.stats_monitor.update_interval_remote_time_to_get_sync((t2 - t1) * 1000)
+        # TODO(jinghan): 保存传输时间数据到文件中以供后续计算不同带宽传输时间使用
         logger.info(f"Batched get serialized takes {(t2 - t1) * 1000:.6f} msec")
+        # 保存传输时间到文件
+        try:
+            with open("/data/miliang/vllm-10.2/LMCache/examples/cachegen/bench_ttft.txt", "a") as f:
+                f.write(f"Batched get serialized takes {(t2 - t1) * 1000:.6f} msec\n")
+        except Exception as ex:
+            logger.warning(f"Failed to write transfer time to file: {ex}")
         
         # Return serialized data WITHOUT deserializing
         return memory_objs

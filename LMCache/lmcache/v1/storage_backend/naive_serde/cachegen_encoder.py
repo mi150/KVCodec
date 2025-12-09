@@ -80,5 +80,5 @@ class CacheGenSerializer(Serializer):
             self.value_bins,
             ntokens,
         )
-
+        logger.info(f"serialize: output_dict.to_bytes() size={len(output_dict.to_bytes())} bytes")
         return BytesBufferMemoryObj(output_dict.to_bytes())

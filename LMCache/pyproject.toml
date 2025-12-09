@@ -56,6 +56,8 @@ issues = "https://github.com/LMCache/LMCache"
 version_file = "lmcache/_version.py"
 # do not include +gREV local version, required for Test PyPI upload
 local_scheme = "no-local-version"
+# Fallback version when git is not available
+fallback_version = "0.1.0.dev0"
 
 [tool.setuptools.dynamic]
 dependencies = { file = ["requirements/common.txt"] }

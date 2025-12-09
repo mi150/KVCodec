@@ -87,7 +87,7 @@ class LMCServerConnector(RemoteConnector):
         port: int,
         loop: asyncio.AbstractEventLoop,
         local_cpu_backend: LocalCPUBackend,
-        bandwidth_limit_mbps: Optional[float] = 128,  # 带宽限制（MB/s）
+        bandwidth_limit_mbps: Optional[float] = 1280,  # 带宽限制（MB/s）
     ):
         # NOTE(Jiayi): According to Python documentation:
         # https://docs.python.org/3/library/asyncio-eventloop.html
@@ -140,7 +140,7 @@ class LMCServerConnector(RemoteConnector):
             received += num_bytes
             
             # 应用带宽限制
-            await self.bandwidth_simulator.throttle(num_bytes)
+            # await self.bandwidth_simulator.throttle(num_bytes)
         logger.info(f"Received all data time is: {received} bytes, {time.time() - start_time:.2f} seconds")
         return memory_obj
 

@@ -6,6 +6,8 @@ import os
 import subprocess
 import tempfile
 import uuid
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 # First Party
 from lmcache.config import LMCacheEngineMetadata
 from lmcache.logging import init_logger
@@ -170,12 +172,21 @@ class KVCodecSerializer(Serializer):
         
         num_videos = len(videos_bytes)
         
-        # 序列化 max tensors 为 fp16 bytes
-        # max_key_tensor 和 max_value_tensor 现在是 [num_layers] 的标量向量
-        max_key_fp16 = max_key_tensor.cpu().to(torch.float16)
-        max_value_fp16 = max_value_tensor.cpu().to(torch.float16)
-        max_key_bytes = max_key_fp16.numpy().tobytes()
-        max_value_bytes = max_value_fp16.numpy().tobytes()
+        # 序列化 max tensors 为 bytes
+        # max_key_tensor 可以是：
+        #   - [num_layers] 的标量向量（量化模式）
+        #   - 任意形状的元数据（fp16 interleaved 模式）
+        if max_key_tensor.numel() > 0:
+            # 保持原始 dtype，不转换为 fp16
+            max_key_bytes = max_key_tensor.cpu().numpy().tobytes()
+        else:
+            max_key_bytes = b''
+        
+        if max_value_tensor.numel() > 0:
+            max_value_bytes = max_value_tensor.cpu().numpy().tobytes()
+        else:
+            max_value_bytes = b''
+            
         max_key_size = len(max_key_bytes)
         max_value_size = len(max_value_bytes)
         
@@ -202,9 +213,9 @@ class KVCodecSerializer(Serializer):
         
         logger.info(f"Serialized: num_videos={num_videos}, shape={tensor_shape}, "
                    f"video_lengths={video_lengths}, "
-                   f"max_key_size={max_key_size} bytes (fp16, {max_key_size//2} layers), "
-                   f"max_value_size={max_value_size} bytes (fp16, {max_value_size//2} layers), "
-                   f"total_size={len(serialized_bytes)} bytes")
+                   f"max_key_size={max_key_size} bytes, "
+                   f"max_value_size={max_value_size} bytes, "
+                   f"total_size={len(serialized_bytes)/1024/1024/1024:.3f} GB")
         
         return serialized_bytes
 
@@ -240,7 +251,6 @@ class KVCodecSerializer(Serializer):
 
         num_frames, height, width, _ = tensor.shape
 
-        print("tensor.shape",tensor.shape)
         frames_np = tensor.cpu().numpy().astype(np.uint8)
 
         # 将所有帧数据准备好
@@ -258,6 +268,8 @@ class KVCodecSerializer(Serializer):
                 '-r', str(fps),  # 帧率
                 '-i', 'pipe:0',  # 从标准输入读取数据
                 '-an',  # 无音频
+                '-g', '20',  # 关键帧间隔为1
+                # "-preset", "veryslow",
                 '-c:v', 'libx265',  # 输出编解码器使用硬件加速的 HEVC 编码器
                 "-x265-params",
                 "lossless=1",  # 使用无损压缩
@@ -274,13 +286,55 @@ class KVCodecSerializer(Serializer):
         if process.returncode != 0:
             error_msg = stderr_data.decode('utf-8', errors='ignore')
             raise RuntimeError(f"FFmpeg 编码失败 (返回码: {process.returncode}):\n{error_msg}")
-        print(f"视频压缩完成，压缩后的视频保存为 {output_video_path}")
         # Read the encoded mp4 file and convert to bytes
         with open(output_video_path, 'rb') as f:
             video_bytes = f.read()
         return video_bytes
 
-    def encode_function(self, tensor: torch.Tensor):
+    def _encode_single_chunk(self, encode_h264_k_chunk, encode_h264_v_chunk, head_num, layer_idx, temp_dir, chunk_idx):
+        """
+        编码单个chunk的辅助函数，用于多线程并发执行
+        
+        参数:
+        - encode_h264_k_chunk: key的chunk数据
+        - encode_h264_v_chunk: value的chunk数据
+        - head_num: head数量
+        - layer_idx: layer索引（用于日志）
+        - temp_dir: 临时文件目录
+        - chunk_idx: chunk索引（用于生成唯一文件名）
+        
+        返回:
+        - (chunk_idx, video_bytes): chunk索引和编码后的字节数据
+        """
+        try:
+            # 为每个chunk生成独立的输出文件路径，避免并发写入冲突
+            random_filename = f"kvcodec_output_{uuid.uuid4().hex}_chunk_{chunk_idx}.mp4"
+            output_video_path = os.path.join(temp_dir, random_filename)
+            
+            # Reshape key和value
+            test_k = self.reshape(encode_h264_k_chunk, head_num)
+            test_v = self.reshape(encode_h264_v_chunk, head_num)
+            test_kv = torch.cat((test_k, test_v), dim=0)
+            
+            # 编码
+            video_bytes = self.compress_tensor_to_h265_lossless(test_kv, output_video_path, layer_idx)
+            
+            # 清理中间tensor
+            del test_k, test_v, test_kv
+            
+            # 删除临时文件
+            try:
+                if os.path.exists(output_video_path):
+                    os.remove(output_video_path)
+            except Exception as e:
+                logger.warning(f"删除临时文件失败 {output_video_path}: {e}")
+            
+            return (chunk_idx, video_bytes)
+        except Exception as e:
+            logger.error(f"编码chunk {chunk_idx}失败: {e}")
+            raise
+
+    def encode_function(self, tensor: torch.Tensor, max_workers=None):
         """
         Given the path to the original key value cache, encode the KV cache
         Fields:
@@ -288,38 +342,74 @@ class KVCodecSerializer(Serializer):
         - quantization_config: the path to the quantization config
         - CHUNK_SIZE: the chunk size to encode, NEEDS to be multiples of 20!!!
         - output_path: the path to the output file
+        - max_workers: 线程池最大工作线程数，默认为None（使用默认值）
         """
         # tensor is [2, num_layers, num_tokens, hidden_size]
-        videos_bytes = list()
-        # Create a temporary file with .mp4 extension
-        temp_dir = tempfile.gettempdir()
-        random_filename = f"kvcodec_output_{uuid.uuid4().hex}.mp4"
-        output_video_path = os.path.join(temp_dir, random_filename)
         tensor = tensor.permute(0, 2, 1, 3)
         # tensor is [2, num_tokens, num_layers, hidden_size]
         encode_h264_k = tensor[0, :, :, :]
         encode_h264_v = tensor[1, :, :, :]
         # encode_h264_k is [num_tokens, num_layers, hidden_size]
-        for i in range((encode_h264_k.shape[1] + 2) // 3):
-            print(encode_h264_k.shape)
-            test_k = self.reshape(encode_h264_k[:,i*3:(i+1)*3,:], tensor.shape[-1]//128)
-            test_v = self.reshape(encode_h264_v[:,i*3:(i+1)*3,:], tensor.shape[-1]//128)
-            test_kv = torch.cat((test_k, test_v), dim=0)
-            videos_bytes.append(self.compress_tensor_to_h265_lossless(test_kv, output_video_path, tensor.shape[-2]))
-            
-            # Liang: 清空循环中的中间tensor，释放GPU内存
-            del test_k, test_v, test_kv
         
-        # Liang: 清空所有中间cuda tensor
+        num_chunks = (encode_h264_k.shape[1] + 2) // 3
+        head_num = tensor.shape[-1] // 128
+        layer_idx = tensor.shape[-2]
+        
+        logger.info(f"开始编码，共{num_chunks}个chunks，head_num={head_num}")
+        t1 = time.perf_counter()
+        # Create a temporary directory for output files
+        temp_dir = tempfile.gettempdir()
+        
+        # 准备所有chunk的数据（在CPU上，避免多线程访问GPU tensor的问题）
+        chunks_data = []
+        for i in range(num_chunks):
+            k_chunk = encode_h264_k[:, i*3:(i+1)*3, :].clone().cpu()
+            v_chunk = encode_h264_v[:, i*3:(i+1)*3, :].clone().cpu()
+            chunks_data.append((k_chunk, v_chunk, i))
+        # 清理原始tensor
         del tensor, encode_h264_k, encode_h264_v
-        # torch.cuda.empty_cache()  # Jinghan: 不需要清空 CUDA 缓存
         
+        # 使用线程池并发编码
+        videos_bytes = [None] * num_chunks  # 预分配列表以保持顺序
+        
+        # 如果没有指定max_workers，使用默认值（通常是CPU核心数）
+        if max_workers is None:
+            max_workers = min(num_chunks, 3)
+        
+        logger.info(f"使用线程池并发编码，线程数={max_workers}")
+        
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            # 提交所有任务
+            future_to_chunk = {
+                executor.submit(
+                    self._encode_single_chunk,
+                    k_chunk, v_chunk, head_num, layer_idx, temp_dir, chunk_idx
+                ): chunk_idx
+                for k_chunk, v_chunk, chunk_idx in chunks_data
+            }
+            
+            # 收集结果
+            completed = 0
+            for future in as_completed(future_to_chunk):
+                chunk_idx = future_to_chunk[future]
+                try:
+                    result_chunk_idx, video_bytes = future.result()
+                    videos_bytes[result_chunk_idx] = video_bytes
+                    completed += 1
+                    if completed % max(1, num_chunks // 10) == 0:
+                        logger.info(f"编码进度: {completed}/{num_chunks} chunks完成")
+                except Exception as e:
+                    logger.error(f"Chunk {chunk_idx}编码失败: {e}")
+                    raise
+        
+        logger.info(f"所有{num_chunks}个chunks编码完成")
+        t2 = time.perf_counter()
+        logger.info(f"Encode function takes {(t2 - t1) * 1000:.6f} msec")
         return videos_bytes
     
     def reshape(self, tensor,head_num):
         tensor = tensor.permute(1,0,2)
         channel, length, z = tensor.shape  
-        print("channel",channel, length, z)
         if channel < 3:
             # 在第一个维度添加一个全0，保证channel为3
             padding_channels = 3 - channel
@@ -329,52 +419,56 @@ class KVCodecSerializer(Serializer):
             del zero_padding
             channel = 3
         tensor = tensor.view(3, length, head_num, 128)
-        # 将tensor重新排列：先在length维度分为10份，在128维度拼接
-        batch_size, length, head_num, feature_dim = tensor.shape  # (3, length, head_num, 128)
+        tensor = tensor.view(3, length, head_num//8, 8, 128)
+        tensor = tensor.permute(0, 1, 3, 2, 4)
+        tensor = tensor.contiguous().view(3, length, 8, 128*head_num//8)
+        height_repeat_times = 5 if head_num == 8 else 2
+        # 将tensor重新排列：在length维度分为height_repeat_times份，在feature_dim维度拼接
+        # 当前tensor shape: (3, length, 8, feature_dim) 其中 feature_dim = 128*head_num//8
+        batch_size, length, num_groups, feature_dim = tensor.shape
         
         # 计算每份的长度
-        chunk_length = length // 10
-        remainder = length % 10
+        chunk_length = length // height_repeat_times
+        remainder = length % height_repeat_times
         
         # 如果不能整除，需要补零
         if remainder != 0:
-            padding_length = 10 - remainder
-            zero_padding = torch.zeros(batch_size, padding_length, head_num, feature_dim, 
+            padding_length = height_repeat_times - remainder
+            zero_padding = torch.zeros(batch_size, padding_length, num_groups, feature_dim, 
                                     dtype=tensor.dtype)  # Jinghan: 使用 CPU
             tensor = torch.cat([tensor, zero_padding], dim=1)
             # Liang: 清空padding tensor
             del zero_padding
             length = tensor.shape[1]
-            chunk_length = length // 10
+            chunk_length = length // height_repeat_times
         
-        # 将length维度分为10份，然后在最后一个维度(128)上拼接
-        tensor_chunks = tensor.view(batch_size, 10, chunk_length, head_num, feature_dim)
-        tensor = tensor_chunks.permute(0, 2, 3, 1, 4)  # (3, chunk_length, head_num, 10, 128)
-        tensor = tensor.contiguous().view(batch_size, chunk_length, head_num, 10 * feature_dim)  # (3, chunk_length, head_num, 1280)
+        # 将length维度分为height_repeat_times份，然后在最后一个维度上拼接
+        tensor_chunks = tensor.view(batch_size, height_repeat_times, chunk_length, num_groups, feature_dim)
+        tensor = tensor_chunks.permute(0, 2, 3, 1, 4)  # (3, chunk_length, 8, height_repeat_times, feature_dim)
+        tensor = tensor.contiguous().view(batch_size, chunk_length, num_groups, height_repeat_times * feature_dim)
         
-        # 在head_num维度上进行拼接，直到达到目标维度
-        # 动态调整 target_head_dim 以适应不同的 head_num（特别是 TP 模式）
-        current_head_dim = head_num
+        # 在num_groups维度上进行拼接，直到达到目标维度
+        # 对于 reshape_v2，num_groups固定为8，需要扩展到目标维度
+        current_group_dim = num_groups  # 当前是8
         
-        # 限制 repeat_times 的最大值以避免数值问题
-        # - head_num=32: target=1600 (repeat 50 times)
-        # - head_num=8:  target=1600 (repeat 200 times) 
-        # - head_num=2:  target=400  (repeat 200 times) <- 修正
-        MAX_REPEAT_TIMES = 200
-        if current_head_dim >= 8:
-            target_head_dim = 1600  # 保持原有行为
+        # 根据 head_num 设置目标维度
+        # head_num=8: 扩展到1600; head_num=32: 扩展到400
+        if head_num == 8:
+            target_group_dim = 800
         else:
-            target_head_dim = current_head_dim * MAX_REPEAT_TIMES
+            # head_num=32时，num_groups=8，feature_dim=128*32//8=512
+            # 目标是让 width 达到合理的视频宽度
+            target_group_dim = 2000
         
-        logger.info(f"reshape: head_num={head_num}, current_head_dim={current_head_dim}, "
-                   f"target_head_dim={target_head_dim}, tensor.shape={tensor.shape}")
+        logger.info(f"reshape_v2: head_num={head_num}, current_group_dim={current_group_dim}, "
+                f"target_group_dim={target_group_dim}, tensor.shape={tensor.shape}")
         
-        if current_head_dim < target_head_dim:
+        if current_group_dim < target_group_dim:
             # 计算需要重复的次数
-            repeat_times = target_head_dim // current_head_dim
-            remainder_heads = target_head_dim % current_head_dim
+            repeat_times = target_group_dim // current_group_dim
+            remainder_groups = target_group_dim % current_group_dim
             
-            # 从length/10的维度切分成repeat_times个
+            # 从chunk_length维度切分成repeat_times个
             chunk_length_per_repeat = tensor.shape[1] // repeat_times if repeat_times > 0 else tensor.shape[1]
             remainder_length = tensor.shape[1] % repeat_times if repeat_times > 0 else 0
             
@@ -394,13 +488,13 @@ class KVCodecSerializer(Serializer):
                 end_idx = (i + 1) * chunk_length_per_repeat
                 repeated_parts.append(tensor[:, start_idx:end_idx, :, :])
             
-            # 处理剩余的头数
-            if remainder_heads > 0:
-                # 取最后一个切片的前remainder_heads个头
+            # 处理剩余的组数
+            if remainder_groups > 0:
+                # 取最后一个切片的前remainder_groups个组
                 last_chunk = repeated_parts[-1] if repeated_parts else tensor
-                repeated_parts.append(last_chunk[:, :, :remainder_heads, :])
+                repeated_parts.append(last_chunk[:, :, :remainder_groups, :])
             
-            # 在head_num维度拼接
+            # 在num_groups维度拼接
             if repeated_parts:
                 tensor = torch.cat(repeated_parts, dim=2)
                 # Liang: 清空repeated_parts列表中的中间tensor

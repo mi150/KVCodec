@@ -162,9 +162,10 @@ class LMCacheEngine:
 
         # Liang: 添加KVCodec video decoding thread pool管理
         # Get max_workers from config, default to 5
+        # TODO(Jinghan): 如果不好，可以改成6
         self.kvcodec_max_workers = config.extra_config.get(
-            "kvcodec_max_workers", 5
-        ) if config.extra_config else 5
+            "kvcodec_max_workers", 10
+        ) if config.extra_config else 10
         self.kvcodec_thread_pool = ThreadPoolExecutor(
             max_workers=self.kvcodec_max_workers,
             thread_name_prefix="kvcodec_decoder"
