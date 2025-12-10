@@ -151,58 +151,90 @@ struct DecodeContextDirect {
   c10::optional<at::Tensor> max_key_tensor;
   c10::optional<at::Tensor> max_value_tensor;
   int bins;                     // 量化的 bins 数量
+  
+  // reshape参数（来自encoder）
+  int original_length;
+  int head_num;
+  int head_repeat_times;
+  int height_repeat_times;
+  int chunk_length;
+  int target_group_dim;
+  int repeat_times;
+  int chunk_length_per_repeat;
 
   std::pair<at::Tensor, at::Tensor> reverse_one_frame(const at::Tensor& frame) {
-    // 基于新的 reshape 编码函数的逆向操作
-    // 视频帧格式: (H, W, 3) = (target_group_dim, height_repeat_times * feature_dim, 3)
+    // 基于新的 reshape 编码函数的逆向操作（使用回传的参数）
+    // 视频帧格式: (H, W, 3) = (target_group_dim, width, 3)
     
     at::Tensor f = frame;  // 输入是单帧: [H, W, 3]
 
     // f shape: [target_group_dim, width, 3]
-    const int64_t target_group_dim = f.size(0);  // 800 (head_num=8) 或 2000 (head_num=32)
-    const int64_t width = f.size(1);
     const int64_t C = f.size(2);  // 通道数 = 3
+    const int64_t width = f.size(1);
+    const int64_t head_dim_val = static_cast<int64_t>(headdim);
+    
+    // 从参数推算 num_groups: target_group_dim = repeat_times * num_groups
+    const int64_t num_groups = target_group_dim / repeat_times;
+    // feature_dim 从 width 推算: width = height_repeat_times * feature_dim
+    const int64_t feature_dim = width / height_repeat_times;
+    
+    at::Tensor t;
+    
+    if (head_repeat_times > 0) {
+      // head_num < 8 的情况：使用 head_repeat_times 扩展
+      // 编码时：view(3, length, head_num * head_repeat_times, 128 // head_repeat_times)
+      
+      // Step 1: 重塑单帧数据
+      // (target_group_dim, width, 3) -> (repeat_times, num_groups, height_repeat_times, feature_dim, 3)
+      t = f.reshape({repeat_times, num_groups, height_repeat_times, feature_dim, C});
+      
+      // Step 2: permute
+      t = t.permute({4, 0, 2, 1, 3});  // [3, repeat_times, height_repeat_times, num_groups, feature_dim]
+      
+      // Step 3: 恢复 head_num 维度
+      // num_groups = headnum * head_repeat_times，需要拆分
+      // feature_dim = 128 / head_repeat_times，需要和 head_repeat_times 合并回 head_dim
+      t = t.reshape({C, repeat_times, height_repeat_times, static_cast<int64_t>(headnum), head_repeat_times, feature_dim});
+      // 合并 head_repeat_times 和 feature_dim 回到 head_dim
+      t = t.reshape({C, repeat_times, height_repeat_times, static_cast<int64_t>(headnum), head_dim_val});
+      
+      // Step 4: 截取前 2 通道 (K 和 V)
+      t = t.narrow(0, 0, 2);
+      
+      // Step 5: 重排为 [tokens_per_frame, 2, head_num, head_dim]
+      const int64_t tokens_per_frame = repeat_times * height_repeat_times;
+      t = t.permute({1, 2, 0, 3, 4});
+      t = t.reshape({tokens_per_frame, 2, static_cast<int64_t>(headnum), head_dim_val});
+    } else {
+      // head_num >= 8 的情况
+      // 编码时：view(3, length, 8, 128*head_num//8) 然后重排
 
-    // 根据 headnum 计算参数
-    const int64_t head_num = static_cast<int64_t>(headnum);
-    const int64_t head_dim = 128;
-    const int64_t feature_dim = 128 * head_num / 8;
-    const int64_t height_repeat_times = (headnum == 8) ? 5 : 2;
-    const int64_t repeat_times = target_group_dim / 8;
+      // Step 1: 重塑单帧数据
+      // (target_group_dim, width, 3) -> (repeat_times, 8, height_repeat_times, feature_dim, 3)
+      t = f.reshape({repeat_times, num_groups, height_repeat_times, feature_dim, C});
+      
+      // Step 2: permute 和 reshape 恢复 head 维度
+      t = t.permute({4, 0, 2, 1, 3});  // [3, repeat_times, height_repeat_times, num_groups, feature_dim]
+      
+      // Step 3: 恢复 head_num 维度
+      // 编码时: view(3, length, head_num//8, 8, 128) -> permute -> view(3, length, 8, 128*head_num//8)
+      // 逆向: view(3, repeat_times, height_repeat_times, 8, head_num//8, 128) -> permute 
+      t = t.reshape({C, repeat_times, height_repeat_times, num_groups, head_num / num_groups, head_dim_val});
+      t = t.permute({0, 1, 2, 4, 3, 5});  // 交换 num_groups 和 head_num/num_groups
+      t = t.reshape({C, repeat_times, height_repeat_times, static_cast<int64_t>(head_num), head_dim_val});
 
-    // 从 seq_len 计算 chunk_length 和 chunk_length_per_repeat
-    int64_t padded_length = seq_len;
-    if (padded_length % height_repeat_times != 0) {
-      padded_length = ((padded_length / height_repeat_times) + 1) * height_repeat_times;
+      // Step 4: 截取前 2 通道 (K 和 V)
+      t = t.narrow(0, 0, 2);  // [2, repeat_times, height_repeat_times, head_num, head_dim]
+      
+      // Step 5: 重排为 [tokens_per_frame, 2, head_num, head_dim]
+      const int64_t tokens_per_frame = repeat_times * height_repeat_times;
+      t = t.permute({1, 2, 0, 3, 4});
+      t = t.reshape({tokens_per_frame, 2, static_cast<int64_t>(head_num), head_dim_val});
     }
-    int64_t chunk_length = padded_length / height_repeat_times;
-    if (chunk_length % repeat_times != 0) {
-      chunk_length = ((chunk_length / repeat_times) + 1) * repeat_times;
-    }
-    const int64_t chunk_length_per_repeat = chunk_length / repeat_times;
 
-    // Step 1: 重塑单帧数据
-    // (target_group_dim, width, 3) -> (repeat_times, 8, height_repeat_times, feature_dim, 3)
-    at::Tensor t = f.reshape({repeat_times, 8, height_repeat_times, feature_dim, C});
-    
-    // Step 2: permute 和 reshape 恢复 head 维度
-    t = t.permute({4, 0, 2, 1, 3});  // [3, repeat_times, height_repeat_times, 8, feature_dim]
-    
-    // Step 3: 恢复 head_num 维度
-    t = t.reshape({C, repeat_times, height_repeat_times, 8, head_num / 8, head_dim});
-    t = t.permute({0, 1, 2, 4, 3, 5});
-    t = t.reshape({C, repeat_times, height_repeat_times, head_num, head_dim});
-
-    // Step 4: 截取前 2 通道 (K 和 V)
-    t = t.narrow(0, 0, 2);  // [2, repeat_times, height_repeat_times, head_num, head_dim]
-    
-    // Step 5: 重排为 [tokens_per_frame, 2, head_num, head_dim]
-    const int64_t tokens_per_frame = repeat_times * height_repeat_times;
-    t = t.permute({1, 2, 0, 3, 4});  // [repeat_times, height_repeat_times, 2, head_num, head_dim]
-    t = t.reshape({tokens_per_frame, 2, head_num, head_dim});
-
-    // 计算当前帧对应的原始序列索引
+    // 计算当前帧对应的原始序列索引（使用回传的chunk_length和chunk_length_per_repeat）
     auto device = f.device();
+    const int64_t tokens_per_frame = repeat_times * height_repeat_times;
     
     at::Tensor repeat_indices = at::arange(repeat_times, at::TensorOptions().dtype(at::kLong).device(device));
     at::Tensor hr_indices = at::arange(height_repeat_times, at::TensorOptions().dtype(at::kLong).device(device));
@@ -210,9 +242,10 @@ struct DecodeContextDirect {
     at::Tensor r_grid = repeat_indices.unsqueeze(1);
     at::Tensor hr_grid = hr_indices.unsqueeze(0);
     
+    // 使用回传的参数计算索引
     at::Tensor idxs_tensor = hr_grid * chunk_length + frame_count + r_grid * chunk_length_per_repeat;
     idxs_tensor = idxs_tensor.flatten();
-    idxs_tensor = at::clamp(idxs_tensor, 0, static_cast<int64_t>(seq_len) - 1);
+    idxs_tensor = at::clamp(idxs_tensor, 0, static_cast<int64_t>(original_length) - 1);
 
     return {t, idxs_tensor};
   }
@@ -409,14 +442,20 @@ static GstPadProbeReturn on_frame_probed_direct(GstPad* pad, GstPadProbeInfo* in
 
   // 准备传输的数据
   // t 的形状: [tokens_per_frame, 2, headnum, headdim]
-  // 需要扩展为: [num_layers, 2, tokens_per_frame, headnum, headdim]
+  // 需要扩展为: [num_layers, 2, tokens_per_frame, headnum * headdim]
   const int num_layers = ctx->end - ctx->st;
+  const int64_t curr_tokens_per_frame = t.size(0);
+  const int64_t curr_headnum = t.size(2);
+  const int64_t curr_headdim = t.size(3);
   
-  // 转置为 [2, tokens_per_frame, headnum, headdim]
-  at::Tensor t_perm = t.permute({1, 0, 2, 3});  // [2, tokens_per_frame, headnum, headdim]
+  // 先合并 headnum 和 headdim: [tokens_per_frame, 2, headnum * headdim]
+  at::Tensor t_merged = t.view({curr_tokens_per_frame, 2, curr_headnum * curr_headdim});
   
-  // 扩展层维度: [num_layers, 2, tokens_per_frame, headnum, headdim]
-  at::Tensor frame_kv = t_perm.unsqueeze(0).expand({num_layers, -1, -1, -1, -1}).contiguous();
+  // 转置为 [2, tokens_per_frame, headnum * headdim]
+  at::Tensor t_perm = t_merged.permute({1, 0, 2});
+  
+  // 扩展层维度: [num_layers, 2, tokens_per_frame, headnum * headdim]
+  at::Tensor frame_kv = t_perm.unsqueeze(0).expand({num_layers, -1, -1, -1}).contiguous();
 
   // 调用sparse_frame_kv_transfer kernel直接传输到paged memory
   sparse_frame_kv_transfer(
@@ -520,7 +559,8 @@ void decode_video_to_paged_memory_cpp(
     int headnum, int headdim,
     int page_buffer_size,
     const c10::optional<at::Tensor>& max_key_tensor,
-    const c10::optional<at::Tensor>& max_value_tensor) {
+    const c10::optional<at::Tensor>& max_value_tensor,
+    const c10::optional<at::Tensor>& reshape_params_tensor) {
   
   TORCH_CHECK(kv_cache_pointers.is_cuda(), "kv_cache_pointers must be a CUDA tensor");
   TORCH_CHECK(slot_mapping.is_cuda(), "slot_mapping must be a CUDA tensor");
@@ -529,8 +569,48 @@ void decode_video_to_paged_memory_cpp(
   ensure_gst_init();
 
   // 计算 bins (假设固定为 256，可以作为参数传入)
-  // 或者从 max_tensor 的存在性推断量化参数
   int bins = 256;  // 默认量化 bins
+  
+  // 从reshape_params tensor中提取参数（如果提供）
+  // reshape_params_tensor 是一个 int64 tensor，shape为[8]
+  // 顺序: [original_length, head_num, head_repeat_times, height_repeat_times, 
+  //        chunk_length, target_group_dim, repeat_times, chunk_length_per_repeat]
+  int original_length = seq_len;  // 默认值
+  int head_num = headnum;
+  int head_repeat_times = -1;
+  int height_repeat_times = (headnum == 8) ? 5 : 2;
+  int chunk_length = 0;
+  int target_group_dim = (headnum <= 8) ? 800 : 2000;
+  int repeat_times = target_group_dim / 8;
+  int chunk_length_per_repeat = 0;
+  
+  if (reshape_params_tensor.has_value()) {
+    at::Tensor params = reshape_params_tensor.value().cpu().contiguous();
+    TORCH_CHECK(params.dim() == 1 && params.size(0) >= 8, 
+                "reshape_params_tensor must be 1D with at least 8 elements");
+    const int64_t* data = params.data_ptr<int64_t>();
+    original_length = static_cast<int>(data[0]);
+    head_num = static_cast<int>(data[1]);
+    head_repeat_times = static_cast<int>(data[2]);
+    height_repeat_times = static_cast<int>(data[3]);
+    chunk_length = static_cast<int>(data[4]);
+    target_group_dim = static_cast<int>(data[5]);
+    repeat_times = static_cast<int>(data[6]);
+    chunk_length_per_repeat = static_cast<int>(data[7]);
+  }
+  
+  // 向后兼容：没有reshape_params时使用旧的计算逻辑
+  if (chunk_length == 0) {
+    int64_t padded_length = seq_len;
+    if (padded_length % height_repeat_times != 0) {
+      padded_length = ((padded_length / height_repeat_times) + 1) * height_repeat_times;
+    }
+    chunk_length = padded_length / height_repeat_times;
+    if (chunk_length % repeat_times != 0) {
+      chunk_length = ((chunk_length / repeat_times) + 1) * repeat_times;
+    }
+    chunk_length_per_repeat = chunk_length / repeat_times;
+  }
 
   DecodeContextDirect ctx{
       .st = st,
@@ -546,7 +626,15 @@ void decode_video_to_paged_memory_cpp(
       .paged_device = kv_cache_pointers.device(),
       .max_key_tensor = max_key_tensor,
       .max_value_tensor = max_value_tensor,
-      .bins = bins
+      .bins = bins,
+      .original_length = original_length,
+      .head_num = head_num,
+      .head_repeat_times = head_repeat_times,
+      .height_repeat_times = height_repeat_times,
+      .chunk_length = chunk_length,
+      .target_group_dim = target_group_dim,
+      .repeat_times = repeat_times,
+      .chunk_length_per_repeat = chunk_length_per_repeat
   };
 
   std::string pipeline_desc =

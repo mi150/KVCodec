@@ -27,7 +27,8 @@ void decode_video_to_paged_memory_cpp(
     int headnum, int headdim,
     int page_buffer_size,
     const c10::optional<at::Tensor>& max_key_tensor,
-    const c10::optional<at::Tensor>& max_value_tensor);
+    const c10::optional<at::Tensor>& max_value_tensor,
+    const c10::optional<at::Tensor>& reshape_params);
 
 PYBIND11_MODULE(c_ops, m) {
   m.def("multi_layer_kv_transfer", &multi_layer_kv_transfer);
@@ -60,6 +61,7 @@ PYBIND11_MODULE(c_ops, m) {
         py::arg("page_buffer_size"),
         py::arg("max_key_tensor") = py::none(),
         py::arg("max_value_tensor") = py::none(),
+        py::arg("reshape_params") = py::none(),
         py::call_guard<py::gil_scoped_release>());
   m.def("sparse_frame_kv_transfer", &sparse_frame_kv_transfer);
 }
