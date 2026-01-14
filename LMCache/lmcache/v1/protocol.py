@@ -11,6 +11,9 @@ import torch
 # First Party
 from lmcache.utils import CacheEngineKey
 from lmcache.v1.memory_management import MemoryFormat
+from lmcache.logging import init_logger
+
+logger = init_logger(__name__)
 
 MAX_KEY_LENGTH = 150
 
@@ -137,8 +140,10 @@ class ClientMetaMessage:
     dtype: Optional[torch.dtype]
     shape: torch.Size
     location: Optional[str] = None
+    layer_idx: Optional[int] = None  # -1 means get all layers, >= 0 means get specific layer
 
     def serialize(self) -> bytes:
+        logger.info(f"Serializing ClientMetaMessage for key: {self.key}, command: {self.command}")
         key_str = self.key.to_string()
         assert len(key_str) <= MAX_KEY_LENGTH, (
             f"Key length {len(key_str)} exceeds maximum {MAX_KEY_LENGTH}"
@@ -148,8 +153,11 @@ class ClientMetaMessage:
         # Pass in shape [x, 0, 0, 0] if it is a bytes memory object
         assert len(self.shape) == 4, "Shape dimension should be 4"
 
+        # Use -1 to indicate no layer_idx (get all layers)
+        layer_idx_val = self.layer_idx if self.layer_idx is not None else -1
+
         packed_bytes = struct.pack(
-            f"iiiiiiiii{MAX_KEY_LENGTH}s",
+            f"iiiiiiiiii{MAX_KEY_LENGTH}s",
             self.command.value,
             self.length,
             int(self.fmt.value),
@@ -159,15 +167,18 @@ class ClientMetaMessage:
             self.shape[1],
             self.shape[2],
             self.shape[3],
+            layer_idx_val,
             key_str.encode().ljust(MAX_KEY_LENGTH),
         )
         return packed_bytes
 
     @staticmethod
     def deserialize(s: bytes) -> "ClientMetaMessage":
-        command, length, fmt, dtype, location, shape0, shape1, shape2, shape3, key = (
-            struct.unpack(f"iiiiiiiii{MAX_KEY_LENGTH}s", s)
+        command, length, fmt, dtype, location, shape0, shape1, shape2, shape3, layer_idx_val, key = (
+            struct.unpack(f"iiiiiiiiii{MAX_KEY_LENGTH}s", s)
         )
+        # Convert -1 back to None
+        layer_idx = layer_idx_val if layer_idx_val >= 0 else None
         return ClientMetaMessage(
             ClientCommand(command),
             CacheEngineKey.from_string(key.decode().strip()),
@@ -176,12 +187,13 @@ class ClientMetaMessage:
             INT_TO_DTYPE[dtype],
             torch.Size([shape0, shape1, shape2, shape3]),
             INT_TO_LOCATION[location],
+            layer_idx,
         )
 
     @staticmethod
     def packlength() -> int:
-        # NOTE: 9 is the number of integers
-        return 4 * 9 + MAX_KEY_LENGTH
+        # NOTE: 10 is the number of integers (added layer_idx)
+        return 4 * 10 + MAX_KEY_LENGTH
 
 
 @dataclass

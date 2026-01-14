@@ -22,10 +22,10 @@ class InstrumentedRemoteConnector(RemoteConnector):
     def __init__(self, connector: RemoteConnector):
         self._connector = connector
         self._stats_monitor = LMCStatsMonitor.GetOrCreate()
-        self.name = self.__repr__()
-
-    async def put(self, key: CacheEngineKey, memory_obj: MemoryObj) -> None:
-        obj_size = memory_obj.get_size()
+        self.name = self.__repr__() 
+    
+    async def put(self, key: CacheEngineKey, memory_obj) -> None:
+        obj_size = sum(chunk.get_size() for chunk in memory_obj)
         begin = time.perf_counter()
         try:
             await self._connector.put(key, memory_obj)
@@ -41,9 +41,10 @@ class InstrumentedRemoteConnector(RemoteConnector):
             f"in {(end - begin) * 1000:.3f}ms"
         )
 
-    async def get(self, key: CacheEngineKey) -> Optional[MemoryObj]:
+    # Liang: 修改get方法，添加layer_idx参数，支持layer-wise执行
+    async def get(self, key: CacheEngineKey, layer_idx: Optional[int] = None) -> Optional[MemoryObj]:
         begin = time.perf_counter()
-        memory_obj = await self._connector.get(key)
+        memory_obj = await self._connector.get(key, layer_idx)
         end = time.perf_counter()
         self._stats_monitor.update_interval_remote_time_to_get((end - begin) * 1000)
         if memory_obj is not None:

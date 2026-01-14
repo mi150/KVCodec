@@ -145,7 +145,7 @@ class LMCServerConnector(RemoteConnector):
         return memory_obj
 
     async def exists(self, key: CacheEngineKey) -> bool:
-        # logger.debug("Call to exists()!")
+        logger.info("Call to exists()!")
 
         async with self.async_socket_lock:
             self.client_socket.sendall(
@@ -156,6 +156,8 @@ class LMCServerConnector(RemoteConnector):
                     MemoryFormat(1),
                     torch.float16,
                     torch.Size([0, 0, 0, 0]),
+                    location=None,
+                    layer_idx=None,
                 ).serialize()
             )
 
@@ -172,46 +174,95 @@ class LMCServerConnector(RemoteConnector):
             logger.warning(f"lm connector failed in exists: {e}")
             return False
 
+    # Liang: 修改put方法，添加layer_idx参数，支持layer-wise执行
     async def put(
         self,
         key: CacheEngineKey,
-        memory_obj: MemoryObj,
+        memory_obj,
     ):
-        # logger.debug("Async call to put()!")
-
-        kv_bytes = memory_obj.byte_array
-        kv_shape = memory_obj.get_shape()
-        kv_dtype = memory_obj.get_dtype()
-        memory_format = memory_obj.get_memory_format()
-
-        # Liang: 修改逻辑，仿真发送数据的时间
-        async with self.async_socket_lock:
-            meta_msg = ClientMetaMessage(
-                ClientCommand.PUT,
-                key,
-                len(kv_bytes),
-                memory_format,
-                kv_dtype,
-                kv_shape,
-            ).serialize()
-            await self.loop.sock_sendall(
-                self.client_socket,
-                meta_msg,
-            )
-
-            # 分块发送数据以应用带宽限制
-            chunk_size = 65536  # 64KB per chunk
-            total_sent = 0
-            while total_sent < len(kv_bytes):
-                end = min(total_sent + chunk_size, len(kv_bytes))
-                chunk = kv_bytes[total_sent:end]
-                await self.loop.sock_sendall(self.client_socket, chunk)
+        logger.info("Async call to put()!")
+        try:
+            # 处理 memory_obj 为 list 的情况
+            if isinstance(memory_obj, list):
+                # 构建带层信息的数据包
+                # 格式：[层数(4字节)] + [每层大小(4字节)*N] + [所有层数据]
+                import struct
                 
-                total_sent = end
+                num_layers = len(memory_obj)
+                layer_sizes = [len(layer.byte_array) for layer in memory_obj]
+                
+                # 构建头部：层数 + 每层大小
+                header = struct.pack('i', num_layers)  # 4字节：层数
+                for size in layer_sizes:
+                    header += struct.pack('i', size)  # 每层4字节：该层大小
+                
+                # 连接所有层的数据
+                layer_data = b''.join([layer.byte_array for layer in memory_obj])
+                
+                # 完整数据包 = 头部 + 所有层数据
+                kv_bytes = header + layer_data
+                
+                kv_shape = memory_obj[0].get_shape()
+                kv_dtype = memory_obj[0].get_dtype()
+                memory_format = memory_obj[0].get_memory_format()
+                
+                logger.info(f"Sending {num_layers} layers, sizes: {layer_sizes}, total with header: {len(kv_bytes)} bytes")
+            else:
+                # 兼容单个 memory_obj 的情况
+                # 使用层数=0表示非分层数据
+                import struct
+                header = struct.pack('i', 0)  # 层数为0表示单个chunk
+                kv_bytes = header + memory_obj.byte_array
+                
+                kv_shape = memory_obj.get_shape()
+                kv_dtype = memory_obj.get_dtype()
+                memory_format = memory_obj.get_memory_format()
+        
+            # Liang: 修改逻辑，仿真发送数据的时间
+            async with self.async_socket_lock:
+                logger.info(f"Sending meta message for key: {key}, shape: {kv_shape}, dtype: {kv_dtype}, memory_format: {memory_format}, length: {len(kv_bytes)}")
+                meta_msg = ClientMetaMessage(
+                    ClientCommand.PUT,
+                    key,
+                    len(kv_bytes),
+                    memory_format,
+                    kv_dtype,
+                    kv_shape,
+                    location=None,
+                    layer_idx=None,
+                ).serialize()
+                await self.loop.sock_sendall(
+                    self.client_socket,
+                    meta_msg,
+                )
+                await self.loop.sock_sendall(self.client_socket, kv_bytes)
+        except Exception as e:
+            logger.info(f"Error in put: {e}")
+            raise
+            # 分块发送数据以应用带宽限制
+            # chunk_size = 65536  # 64KB per chunk
+            # total_sent = 0
+            # while total_sent < len(kv_bytes):
+            #     end = min(total_sent + chunk_size, len(kv_bytes))
+            #     chunk = kv_bytes[total_sent:end]
+            #     await self.loop.sock_sendall(self.client_socket, chunk)
+                
+            #     total_sent = end
 
     # TODO(Jiayi): This should be an async function
+    # Liang: 修改get方法，添加layer_idx参数，支持layer-wise执行
     @_lmcache_nvtx_annotate
-    async def get(self, key: CacheEngineKey) -> Optional[MemoryObj]:
+    async def get(self, key: CacheEngineKey, layer_idx: Optional[int] = None) -> Optional[MemoryObj]:
+        """
+        Get KV cache data from the server.
+        
+        Args:
+            key: the cache engine key
+            layer_idx: optional layer index. If None, get all layers; if >= 0, get specific layer
+            
+        Returns:
+            MemoryObj containing the requested data, or None if not found
+        """
         # NOTE(Jiayi): Not using any await in the following as
         # we don't want to yield control to other tasks which could
         # sacrifice the performance loading to trade the performance of
@@ -225,6 +276,8 @@ class LMCServerConnector(RemoteConnector):
                     MemoryFormat(1),
                     torch.float16,
                     torch.Size([0, 0, 0, 0]),
+                    location=None,
+                    layer_idx=layer_idx,
                 ).serialize()
             )
 

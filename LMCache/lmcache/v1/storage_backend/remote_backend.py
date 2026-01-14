@@ -3,8 +3,13 @@
 from concurrent.futures import Future, TimeoutError
 from typing import Any, List, Optional, Sequence, Set
 import asyncio
+import struct
 import threading
 import time
+
+# Third Party
+import torch
+import numpy as np
 
 # First Party
 from lmcache.config import LMCacheEngineMetadata
@@ -149,8 +154,10 @@ class RemoteBackend(StorageBackendInterface):
             if self.config.extra_config is not None and self.config.extra_config.get(
                 "use_exists_sync", False
             ):
+                logger.info(f"Using exists_sync for key: {key}")
                 return self.connection.exists_sync(key)
             else:
+                logger.info(f"Using exists for key: {key}")
                 future = asyncio.run_coroutine_threadsafe(
                     self.connection.exists(key), self.loop
                 )
@@ -203,6 +210,7 @@ class RemoteBackend(StorageBackendInterface):
 
         # NOTE: No need to do error handling here
         # since the `future` is never waited
+        logger.info(f"Submitting put task for key: {key}, compressed_memory_obj length: {len(compressed_memory_obj)}")
         future = asyncio.run_coroutine_threadsafe(
             self.connection.put(key, compressed_memory_obj), self.loop
         )
@@ -300,6 +308,7 @@ class RemoteBackend(StorageBackendInterface):
         self,
         keys: List[CacheEngineKey],
     ) -> List[Optional[MemoryObj]]:
+        logger.info("batched_get_blocking")
         if self.connection is None:
             logger.warning("Connection is None in batched_get_blocking, returning None")
             return [None] * len(keys)
@@ -397,6 +406,58 @@ class RemoteBackend(StorageBackendInterface):
             f"decompressed memory objs length: {len(decompressed_memory_objs)}"
         )
         return decompressed_memory_objs
+
+    # Liang: 添加批量获取序列化数据，用于kvcodec的异步layerwise加载
+    def batched_get_serialized_layer(
+        self,
+        key: CacheEngineKey,
+        layer_idx: int,
+    ) -> List[Optional[MemoryObj]]:
+        """Get serialized memory objects without deserializing them.
+        
+        This is useful for kvcodec where we want to deserialize layer by layer.
+        
+        Returns:
+            List of BytesBufferMemoryObj (serialized data), not deserialized.
+        """
+        if self.connection is None:
+            logger.warning("Connection is None in batched_get_serialized, returning None")
+            return None
+
+        # For MLA worker id as 0 mode, use worker_id 0
+        if self._mla_worker_id_as0_mode:
+            new_key = CacheEngineKey(
+                key.fmt,
+                key.model_name,
+                key.world_size,
+                0,
+                key.chunk_hash,
+                key.request_configs,
+            )
+        else:
+            new_key = key
+        t1 = time.perf_counter()
+        future = asyncio.run_coroutine_threadsafe(self.connection.get(new_key, layer_idx), self.loop)
+        try:
+            memory_obj = future.result(self.blocking_timeout_secs)
+        except Exception as e:
+            if isinstance(e, TimeoutError):
+                logger.warning(
+                    "get serialized layer timeout, trigger cancel the future task"
+                )
+                future.cancel()
+            with self.lock:
+                self.connection = None
+                self.failure_time = time.time()
+            logger.warning(
+                f"Error occurred in batched_get_serialized_layer: {e}, returning None"
+            )
+            return None
+        t2 = time.perf_counter()
+        self.stats_monitor.update_interval_remote_time_to_get_sync((t2 - t1) * 1000)
+        if memory_obj is None:
+            return None
+        return memory_obj
 
     # Liang: 添加批量获取序列化数据，用于kvcodec的异步layerwise加载
     def batched_get_serialized(
