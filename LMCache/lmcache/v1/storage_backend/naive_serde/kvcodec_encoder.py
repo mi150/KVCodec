@@ -11,7 +11,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # First Party
 from lmcache.config import LMCacheEngineMetadata
 from lmcache.logging import init_logger
-from lmcache.storage_backend.serde.cachegen_encoder import encode_function
 from lmcache.utils import _lmcache_nvtx_annotate
 from lmcache.v1.config import LMCacheEngineConfig
 from lmcache.v1.memory_management import BytesBufferMemoryObj, MemoryObj
@@ -57,15 +56,15 @@ class KVCodecSerializer(Serializer):
 
     # TODO(Jiayi): A lot of memory copies can be avoided in this function.
     @_lmcache_nvtx_annotate
-    def serialize(self, memory_obj: MemoryObj) -> BytesBufferMemoryObj:
+    def serialize(self, memory_obj: MemoryObj):
         """
-        Serialize a KV_2LTD MemoryObj to CACHEGEN_BINARY MemoryObj.
+        Serialize a KV_2LTD MemoryObj to multiple layer-wise CACHEGEN_BINARY MemoryObjs.
 
         Input:
             memory_obj: the memory object to be serialized.
 
         Returns:
-            MemoryObj: the serialized binary memory object.
+            List[BytesBufferMemoryObj]: list of serialized binary memory objects, one per layer.
         """
 
         # TODO(Jiayi): please avoid this copy by directly performing
@@ -111,7 +110,6 @@ class KVCodecSerializer(Serializer):
                    f"max={quantized_tensor_uint8.max().item()}")
         
         # 使用量化后的 uint8 tensor 进行编码
-        # videos_bytes = self.encode_function(quantized_tensor_uint8)
         reshape_params = None
         if self.dummy: # Jinghan: 使用 dummy 模式
             videos_bytes = self._get_preencoded_videos(quantized_tensor_uint8.shape[2])
@@ -138,17 +136,28 @@ class KVCodecSerializer(Serializer):
         logger.info(f"DEBUG ENCODER: max_key.shape = {combined_max_key.shape}, "
                    f"max_value.shape = {combined_max_value.shape}")
         
-        # 序列化：创建包含元数据、max tensors 和数据的字节流
-        serialized_bytes = self._serialize_videos_with_metadata(
-            videos_bytes, 
-            tensor.shape, 
-            combined_max_key, 
-            combined_max_value,
-            reshape_params
-        )
+        # 分层序列化：为每个layer创建单独的BytesBufferMemoryObj
+        num_chunks = len(videos_bytes)
+        layer_objs = []
         
-        result = BytesBufferMemoryObj(serialized_bytes)
-        logger.info(f"DEBUG ENCODER: Created BytesBufferMemoryObj with {len(videos_bytes)} videos")
+        for layer_idx in range(num_chunks):
+            # 为每一层创建单独的max tensors（只包含该层的max值）
+            layer_max_key = combined_max_key[layer_idx:layer_idx+1]  # 保持维度
+            layer_max_value = combined_max_value[layer_idx:layer_idx+1]
+            
+            # 序列化单个layer的数据
+            serialized_bytes = self._serialize_videos_with_metadata(
+                    [videos_bytes[layer_idx]],  # 单个video
+                tensor.shape, 
+                    layer_max_key, 
+                    layer_max_value,
+                reshape_params
+            )
+                
+            layer_obj = BytesBufferMemoryObj(serialized_bytes)
+            layer_objs.append(layer_obj)
+        
+        logger.info(f"DEBUG ENCODER: Created {len(layer_objs)} layer-wise BytesBufferMemoryObjs")
         
         # Liang: 清空中间 tensor，释放内存
         del tensor, key_tensors, value_tensors, quantized_tensor, quantized_tensor_uint8
@@ -157,7 +166,7 @@ class KVCodecSerializer(Serializer):
         del stacked_key, stacked_value
         # torch.cuda.empty_cache()  # Jinghan: 不需要清空 CUDA 缓存
         
-        return result
+        return layer_objs
     
     def _serialize_videos_with_metadata(
         self, 
@@ -285,19 +294,30 @@ class KVCodecSerializer(Serializer):
         process = subprocess.Popen(
             [
                 'ffmpeg',
-                '-y',  # 覆盖输出文件
-                '-f', 'rawvideo',  # 指定输入格式为原始视频
-                '-vcodec', 'rawvideo',  # 输入编解码器
-                '-pix_fmt', 'rgb24',  # 输入像素格式
-                '-s', f'{width}x{height}',  # 帧大小
-                '-r', str(fps),  # 帧率
-                '-i', 'pipe:0',  # 从标准输入读取数据
-                '-an',  # 无音频
-                '-g', '10',  # 关键帧间隔为1
-                # "-preset", "veryslow",
-                '-c:v', 'libx265',  # 输出编解码器使用硬件加速的 HEVC 编码器
-                "-x265-params",
-                "lossless=1",  # 使用无损压缩
+                '-y',
+                '-f', 'rawvideo',
+                '-vcodec', 'rawvideo',
+                '-pix_fmt', 'rgb24',
+                '-s', f'{width}x{height}',  # 原始分辨率
+                '-r', str(fps),
+                '-i', 'pipe:0',
+                '-an',
+                
+                # --- 关键修改 1: 像素格式 ---
+                # 必须使用 yuv444p 或 gbrp 来承载无损 RGB 数据
+                # 否则 rgb24 -> yuv420p 的转换本身就是有损的！
+                '-pix_fmt', 'yuv444p', 
+                
+                '-c:v', 'libx265',
+                '-x265-params', 
+                (
+                    'lossless=1:'      # 保持无损
+                    'bframes=0:'       # 禁用B帧 (极大降低延迟)
+                    'ref=1:'           # 仅参考1帧 (降低显存带宽)
+                    'no-sao=1:'        # 关闭SAO滤波 (减少计算)
+                    'no-deblock=1:'    # 关闭去块滤波 (减少计算)
+                    'wpp=1:'           # 确保并行处理开启
+                ),
                 output_video_path
             ],
             stdin=subprocess.PIPE,
@@ -316,7 +336,7 @@ class KVCodecSerializer(Serializer):
             video_bytes = f.read()
         return video_bytes
 
-    def _encode_single_chunk(self, encode_h264_k_chunk, encode_h264_v_chunk, head_num, layer_idx, temp_dir, chunk_idx):
+    def _encode_single_chunk(self, encode_h264_k_chunk, encode_h264_v_chunk, head_num, layer_idx, temp_dir, chunk_idx, resolution=None):
         """
         编码单个chunk的辅助函数，用于多线程并发执行
         
@@ -335,7 +355,7 @@ class KVCodecSerializer(Serializer):
             # 为每个chunk生成独立的输出文件路径，避免并发写入冲突
             random_filename = f"kvcodec_output_{uuid.uuid4().hex}_chunk_{chunk_idx}.mp4"
             output_video_path = os.path.join(temp_dir, random_filename)
-            
+            output_video_path_lossless = os.path.join("/data/miliang/vllm-10.2/LMCache/examples/cachegen", "lossless_origin.mp4")
             # Reshape key和value
             test_k, reshape_params_k = self.reshape(encode_h264_k_chunk, head_num)
             test_v, reshape_params_v = self.reshape(encode_h264_v_chunk, head_num)
@@ -343,7 +363,7 @@ class KVCodecSerializer(Serializer):
             test_kv = torch.cat((test_k, test_v), dim=0)
             
             # 编码
-            video_bytes = self.compress_tensor_to_h265_lossless(test_kv, output_video_path, layer_idx)
+            video_bytes = self.compress_tensor_to_h265_lossless(test_kv, output_video_path_lossless if chunk_idx == 0 else output_video_path, layer_idx)
             
             # 清理中间tensor
             del test_k, test_v, test_kv
@@ -360,7 +380,7 @@ class KVCodecSerializer(Serializer):
             logger.error(f"编码chunk {chunk_idx}失败: {e}")
             raise
 
-    def encode_function(self, tensor: torch.Tensor, max_workers=None):
+    def encode_function(self, tensor: torch.Tensor, max_workers=None, resolution=None):
         """
         Given the path to the original key value cache, encode the KV cache
         Fields:
@@ -436,7 +456,7 @@ class KVCodecSerializer(Serializer):
         logger.info(f"Encode function takes {(t2 - t1) * 1000:.6f} msec")
         return videos_bytes, reshape_params
     
-    def reshape(self, tensor, head_num):
+    def reshape(self, tensor, head_num, resolution=None):
         """
         Reshape tensor for video encoding
         返回: (reshaped_tensor, reshape_params_dict)

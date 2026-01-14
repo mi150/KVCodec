@@ -90,11 +90,33 @@ class KVCodecDeserializer(Deserializer):
         """
         从序列化的 bytes 中提取视频列表、tensor shape、max tensors 和 reshape参数
         
+        支持两种模式：
+        1. 完整数据（所有层）：num_videos = 总层数
+        2. 单层数据（分层存储）：num_videos = 1
+        
         返回: (videos_bytes: list, tensor_shape: tuple, max_key_tensor: torch.Tensor, 
                max_value_tensor: torch.Tensor, reshape_params: dict)
         """
         import struct
         import numpy as np
+        
+        # 确保 serialized_bytes 是 bytes-like 对象
+        if hasattr(serialized_bytes, 'byte_array'):
+            # BytesBufferMemoryObj 或 TensorMemoryObj
+            serialized_bytes = serialized_bytes.byte_array
+        elif hasattr(serialized_bytes, 'raw_data'):
+            # MemoryObj 的 raw_data 属性
+            raw = serialized_bytes.raw_data
+            if hasattr(raw, 'numpy'):
+                serialized_bytes = raw.numpy().tobytes()
+            else:
+                serialized_bytes = bytes(raw)
+        elif hasattr(serialized_bytes, 'numpy'):
+            # 直接是 torch.Tensor
+            serialized_bytes = serialized_bytes.numpy().tobytes()
+        elif isinstance(serialized_bytes, (bytearray, memoryview)):
+            # bytearray 或 memoryview，转换为 bytes
+            serialized_bytes = bytes(serialized_bytes)
         
         # 首先读取 num_videos (4 bytes)
         num_videos = struct.unpack_from('i', serialized_bytes, 0)[0]
@@ -145,19 +167,18 @@ class KVCodecDeserializer(Deserializer):
         offset += max_value_size
         
         # 将 bytes 转换回 tensor
-        # max tensors 现在是 fp16 格式，shape 为 [num_layers] (每层一个全局最大值)
-        # 从 tensor_shape 推断: tensor_shape = (2, num_layers, num_tokens, hidden_size)
-        num_layers = tensor_shape[1]
-        num_tokens = tensor_shape[2]
-        hidden_size = tensor_shape[3]
+        # max tensors 是 float32 格式（由 encoder 的 quantize 方法生成）
+        # 每层一个全局最大值，对于单层数据 num_elements = 1
+        # 根据实际字节数确定元素个数（float32 每个元素 4 字节）
+        num_max_elements = max_key_size // 4  # float32 = 4 bytes
         
-        # 使用 float16 读取
-        max_key_array = np.frombuffer(max_key_bytes, dtype=np.float16)
-        max_value_array = np.frombuffer(max_value_bytes, dtype=np.float16)
+        # 使用 float32 读取（与 encoder 保持一致）
+        max_key_array = np.frombuffer(max_key_bytes, dtype=np.float32)
+        max_value_array = np.frombuffer(max_value_bytes, dtype=np.float32)
         
-        # 转换为 torch tensor，shape 为 [num_layers]
-        max_key_tensor = torch.from_numpy(max_key_array).to(torch.float32)  # 转回 float32 用于计算
-        max_value_tensor = torch.from_numpy(max_value_array).to(torch.float32)
+        # 转换为 torch tensor
+        max_key_tensor = torch.from_numpy(max_key_array.copy()).to(torch.float32)
+        max_value_tensor = torch.from_numpy(max_value_array.copy()).to(torch.float32)
         
         # 从数据部分提取各个视频
         videos_bytes = []
@@ -167,8 +188,8 @@ class KVCodecDeserializer(Deserializer):
             offset += length
         
         logger.info(f"Deserialized {len(videos_bytes)} videos, "
-                   f"max_key.shape={max_key_tensor.shape} (per-layer scalars), "
-                   f"max_value.shape={max_value_tensor.shape} (per-layer scalars)")
+                   f"max_key.shape={max_key_tensor.shape}, "
+                   f"max_value.shape={max_value_tensor.shape}")
         
         return videos_bytes, tensor_shape, max_key_tensor, max_value_tensor, reshape_params
     
