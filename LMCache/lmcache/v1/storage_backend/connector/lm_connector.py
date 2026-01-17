@@ -11,7 +11,12 @@ import torch
 # First Party
 from lmcache.logging import init_logger
 from lmcache.utils import CacheEngineKey, _lmcache_nvtx_annotate
-from lmcache.v1.memory_management import MemoryFormat, MemoryObj
+from lmcache.v1.memory_management import (
+    BytesBufferMemoryObj,
+    MemoryFormat,
+    MemoryObj,
+    MemoryObjMetadata,
+)
 from lmcache.v1.protocol import (
     ClientCommand,
     ClientMetaMessage,
@@ -130,6 +135,38 @@ class LMCServerConnector(RemoteConnector):
             return None
 
         buffer = memory_obj.byte_array
+        
+        # Liang: 检查分配的 buffer 是否足够大
+        # 在 layer-wise 模式下，服务器返回的 length 可能大于基于 shape 计算的 buffer 大小
+        if len(buffer) < n:
+            logger.info(
+                f"Allocated buffer size ({len(buffer)}) is smaller than required ({n}), "
+                f"falling back to BytesBufferMemoryObj"
+            )
+            # 创建一个足够大的 bytearray 来接收数据
+            buffer = bytearray(n)
+            view = memoryview(buffer)
+            start_time = time.time()
+            while received < n:
+                num_bytes = self.client_socket.recv_into(view[received:], n - received)
+                if num_bytes == 0:
+                    return None
+                received += num_bytes
+            logger.info(f"Received all data time is: {received} bytes, {time.time() - start_time:.2f} seconds")
+            # 使用 BytesBufferMemoryObj 包装，保留原始的 shape/dtype/fmt 信息
+            return BytesBufferMemoryObj(
+                bytes(buffer),
+                MemoryObjMetadata(
+                    shape=meta.shape,
+                    dtype=meta.dtype,
+                    address=0,
+                    phy_size=n,
+                    ref_count=1,
+                    pin_count=0,
+                    fmt=meta.fmt,
+                ),
+            )
+        
         view = memoryview(buffer)
         # Liang: 添加开始时间，用于计算接收所有数据的时间
         start_time = time.time()
@@ -141,7 +178,14 @@ class LMCServerConnector(RemoteConnector):
             
             # 应用带宽限制
             # await self.bandwidth_simulator.throttle(num_bytes)
-        logger.info(f"Received all data time is: {received} bytes, {time.time() - start_time:.2f} seconds")
+        duration = time.time() - start_time
+        if duration > 0:
+            bandwidth = received / duration / (1024 * 1024)  # MB/s
+            logger.info(f"Received all data: {received} bytes in {duration:.6f} seconds (Bandwidth: {bandwidth:.2f} MB/s)")
+            with open("/data/miliang/vllm-10.2/LMCache/examples/cachegen/time_1gbps.txt", "a") as f:
+                f.write(f"Received all data: {received} bytes in {duration:.6f} seconds (Bandwidth: {bandwidth:.2f} MB/s)\n")
+        else:
+            logger.info(f"Received all data: {received} bytes in {duration:.6f} seconds (Duration too short to calculate bandwidth)")
         return memory_obj
 
     async def exists(self, key: CacheEngineKey) -> bool:

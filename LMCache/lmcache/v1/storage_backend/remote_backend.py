@@ -210,7 +210,7 @@ class RemoteBackend(StorageBackendInterface):
 
         # NOTE: No need to do error handling here
         # since the `future` is never waited
-        logger.info(f"Submitting put task for key: {key}, compressed_memory_obj length: {len(compressed_memory_obj)}")
+        # logger.info(f"Submitting put task for key: {key}, compressed_memory_obj length: {len(compressed_memory_obj)}")
         future = asyncio.run_coroutine_threadsafe(
             self.connection.put(key, compressed_memory_obj), self.loop
         )

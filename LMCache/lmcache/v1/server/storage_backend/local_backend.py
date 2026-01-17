@@ -115,6 +115,7 @@ class LMSLocalBackend(LMSBackendInterface):
             # Check if data is a list (layer-wise storage)
             if isinstance(mem_obj, list):
                 if 0 <= layer_idx < len(mem_obj):
+                    logger.info(f"Returning layer {layer_idx} for key {key}")
                     return mem_obj[layer_idx]  # 返回 LMSMemoryObj
                 else:
                     logger.warning(f"Layer index {layer_idx} out of range for key {key} (has {len(mem_obj)} layers)")
