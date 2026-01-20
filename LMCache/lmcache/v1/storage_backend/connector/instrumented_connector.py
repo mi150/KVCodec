@@ -25,7 +25,10 @@ class InstrumentedRemoteConnector(RemoteConnector):
         self.name = self.__repr__() 
     
     async def put(self, key: CacheEngineKey, memory_obj) -> None:
-        obj_size = sum(chunk.get_size() for chunk in memory_obj)
+        if isinstance(memory_obj, list):
+            obj_size = sum(chunk.get_size() for chunk in memory_obj)
+        else:
+            obj_size = memory_obj.get_size()
         begin = time.perf_counter()
         try:
             await self._connector.put(key, memory_obj)
