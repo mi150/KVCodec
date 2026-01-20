@@ -53,6 +53,18 @@ from lmcache.v1.token_database import (
     TokenDatabase,
 )
 
+# Liang: 导入 TP group 用于跨 TP ranks 的同步
+try:
+    from vllm.distributed.parallel_state import (
+        get_tp_group,
+        get_tensor_model_parallel_world_size,
+    )
+    _HAS_TP_GROUP = True
+except ImportError:
+    _HAS_TP_GROUP = False
+    logger_temp = init_logger(__name__)
+    logger_temp.warning("Failed to import TP group utilities, TP synchronization will be disabled")
+
 logger = init_logger(__name__)
 
 
@@ -164,8 +176,8 @@ class LMCacheEngine:
         # Get max_workers from config, default to 5
         # TODO(Jinghan): 如果不好，可以改成6
         self.kvcodec_max_workers = config.extra_config.get(
-            "kvcodec_max_workers", 6
-        ) if config.extra_config else 6
+            "kvcodec_max_workers", 5
+        ) if config.extra_config else 5
         self.kvcodec_thread_pool = ThreadPoolExecutor(
             max_workers=self.kvcodec_max_workers,
             thread_name_prefix="kvcodec_decoder"
@@ -673,6 +685,10 @@ class LMCacheEngine:
             "remote_deserializer should be initialized in __init__ when remote_serde is set"
         deserializer = self.remote_deserializer
         
+        # Create event for first layer completion notification
+        # 用于后台线程通知主线程"第一层完成"，主线程在此做TP同步后再通知调度器
+        first_layer_ready_event = threading.Event()
+        
         # Step 3: Define background worker for layerwise decoding and transfer
         def _layerwise_load_worker():
             try:
@@ -822,6 +838,7 @@ class LMCacheEngine:
                 from collections import Counter
                 video_chunk_counter = Counter()
                 video_chunk_lock = threading.Lock()
+                completed_videos = set()  # 记录已完成的videos
                 
                 # 等待所有chunks完成，并按video粒度设置完成信号
                 for future in as_completed(future_to_task.keys()):
@@ -834,28 +851,29 @@ class LMCacheEngine:
                             video_chunk_counter[video_idx] += 1
                             completed_chunks = video_chunk_counter[video_idx]
                             
-                            # 如果当前video的所有chunks都完成了，设置layer ready信号
+                            # 如果当前video的所有chunks都完成了，记录到completed_videos
                             expected_chunks = num_chunks_per_video.get(video_idx, 0)
                             if completed_chunks == expected_chunks:
-                                start_layer = video_idx * layers_per_video
-                                end_layer = min(start_layer + layers_per_video, self.num_layers)
-                                
-                                # logger.info(f"All chunks completed for video {video_idx}, setting layer ready signals for layers {start_layer} to {end_layer-1}")
-                                
-                                # 设置layer ready信号
-                                for layer_id in range(start_layer, end_layer):
-                                    if deserialize_signal is not None and req_id is not None:
-                                        deserialize_signal.set_layer_ready(req_id, layer_id)
-                                        # logger.info(f"[PIPELINE] Layer {layer_id} ready on GPU (direct decode) for request {req_id}")
-                                    
-                                    # 对于第一个video的第一层，触发callback
-                                    if (layer_id == 0 and video_idx == 0 and 
-                                        first_layer_callback is not None and req_id is not None):
-                                        first_layer_callback(req_id)
-                                        logger.info(f"[PIPELINE] First layer callback triggered for request {req_id}")
+                                completed_videos.add(video_idx)
                             
                     except Exception as e:
                         logger.error(f"Chunk {chunk_idx} processing failed for video {video_idx}: {e}", exc_info=True)
+                
+                for video_idx in sorted(completed_videos):
+                    start_layer = video_idx * layers_per_video
+                    end_layer = min(start_layer + layers_per_video, self.num_layers)
+                    
+                    # 设置layer ready信号
+                    for layer_id in range(start_layer, end_layer):
+                        if deserialize_signal is not None and req_id is not None:
+                            deserialize_signal.set_layer_ready(req_id, layer_id)
+                            # logger.info(f"[PIPELINE] Layer {layer_id} ready on GPU (direct decode) for request {req_id}")
+                        
+                        # 对于第一个video的第一层，通知主线程（而不是直接调用callback）
+                        # 主线程会在收到通知后做TP同步，然后再调用callback通知调度器
+                        if (layer_id == 0 and video_idx == 0 and req_id is not None):
+                            first_layer_ready_event.set()
+                            logger.info(f"[PIPELINE] First layer completed, notifying main thread for request {req_id}")
                 
                 # Clean up serialized memory objects
                 for memory_obj in memory_objs:
@@ -905,6 +923,31 @@ class LMCacheEngine:
             daemon=True,
         )
         worker_thread.start()
+        
+        # Step 5: Wait for first layer completion and do TP sync in main thread
+        # 在主线程等待第一层完成，然后做TP同步，保证所有TP ranks都完成后再通知调度器
+        if first_layer_callback is not None and req_id is not None:
+            logger.info(f"[TP-SYNC] Main thread waiting for first layer completion for request {req_id}")
+            # 等待后台线程完成第一层（设置超时避免无限等待）
+            if first_layer_ready_event.wait(timeout=120.0):
+                logger.info(f"[TP-SYNC] First layer completed, performing TP barrier for request {req_id}")
+                # 在主线程做TP barrier，确保所有TP ranks都完成了第一层
+                if _HAS_TP_GROUP:
+                    try:
+                        tp_size = get_tensor_model_parallel_world_size()
+                        if tp_size > 1:
+                            tp_group = get_tp_group()
+                            logger.info(f"[TP-SYNC] Rank waiting at barrier for first layer (request {req_id})")
+                            tp_group.barrier()
+                            logger.info(f"[TP-SYNC] All TP ranks completed first layer, notifying scheduler for request {req_id}")
+                    except Exception as e:
+                        logger.warning(f"[TP-SYNC] Failed to perform TP barrier for request {req_id}: {e}")
+                
+                # TP同步完成后，调用callback通知调度器
+                first_layer_callback(req_id)
+                logger.info(f"[PIPELINE] First layer callback triggered after TP sync for request {req_id}")
+            else:
+                logger.error(f"[TP-SYNC] Timeout waiting for first layer completion for request {req_id}")
         
         return ret_mask
 

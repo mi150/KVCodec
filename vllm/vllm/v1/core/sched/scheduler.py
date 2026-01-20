@@ -40,6 +40,9 @@ from lmcache.integration.vllm.utils import (
     lmcache_get_or_create_config,
 )
 
+# Liang: 导入LayerDeserializeSignal相关函数用于估计解码进度
+from vllm.forward_context import get_signal_for_layer
+
 logger = init_logger(__name__)
 
 
@@ -364,6 +367,41 @@ class Scheduler(SchedulerInterface):
 
                 # KVTransfer: skip request if still waiting for remote kvs.
                 if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                    # Liang: 在kvcodec模式下，估计剩余解码时间，提前将请求标记为ready
+                    if self.remote_serde in ("kvcodec"):
+                        # 获取deserialize信号以检查层的解码状态
+                        deserialize_signal = get_signal_for_layer()
+                        if deserialize_signal is not None:
+                            # 获取模型总层数
+                            num_layers = self.vllm_config.model_config.hf_config.num_hidden_layers
+                            
+                            # 统计还未解码完成的层数
+                            num_unfinished_layers = 0
+                            for layer_idx in range(num_layers):
+                                if not deserialize_signal.is_layer_ready(request.request_id, layer_idx):
+                                    num_unfinished_layers += 1
+                            
+                            # 估计剩余解码时间（一层500ms，5个并发worker）
+                            time_per_layer_ms = 500.0
+                            num_concurrent_workers = 5
+                            estimated_remaining_time_ms = (num_unfinished_layers * time_per_layer_ms) / num_concurrent_workers
+                            
+                            # 估计计算耗时（1000 token需要100ms）
+                            num_tokens_to_compute = request.num_tokens - request.num_computed_tokens
+                            estimated_compute_time_ms = (num_tokens_to_compute / 1000.0) * 100.0
+                            
+                            # 如果剩余解码时间 <= 计算耗时，提前标记为ready
+                            if estimated_remaining_time_ms <= estimated_compute_time_ms:
+                                logger.info(
+                                    f"[KVCODEC-SCHEDULE] Request {request.request_id}: "
+                                    f"unfinished_layers={num_unfinished_layers}, "
+                                    f"estimated_remaining_time={estimated_remaining_time_ms:.2f}ms, "
+                                    f"estimated_compute_time={estimated_compute_time_ms:.2f}ms, "
+                                    f"marking as ready early"
+                                )
+                                # 将请求添加到finished_recving_kv_req_ids，让后续逻辑认为已经ready
+                                self.finished_recving_kv_req_ids.add(request.request_id)
+                    
                     is_ready = self._update_waiting_for_remote_kv(request)
                     # logger.info(f"Liang: {request.request_id} is_ready: {is_ready}")
                     if is_ready:
