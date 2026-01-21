@@ -384,6 +384,10 @@ class StorageManager:
         keys: List[CacheEngineKey],
         location: Optional[str] = None,
         layer_idx: Optional[int] = None,
+        gpu_connector=None,
+        starts: Optional[List[int]] = None,
+        ends: Optional[List[int]] = None,
+        **kwargs
     ) -> Optional[List[Optional[MemoryObj]]]:
         """
         Blocking function to get the memory objects from the storages.
@@ -392,7 +396,14 @@ class StorageManager:
         for backend_name, storage_backend in self.storage_backends.items():
             if location and backend_name != location:
                 continue
-            memory_objs = storage_backend.batched_get_blocking(keys)
+            # Liang: 传递gpu_connector和start/end信息到backend
+            memory_objs = storage_backend.batched_get_blocking(
+                keys, 
+                gpu_connector=gpu_connector,
+                starts=starts,
+                ends=ends,
+                **kwargs
+            )
             if memory_objs:
                 return memory_objs
         return None

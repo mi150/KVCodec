@@ -550,11 +550,8 @@ class LMCacheEngine:
         # cpu tensor for the sake of performance.
         # For example, disk->gpu is faster than disk->cpu->gpu.
         # RDMA is another example.
-        if len(reordered_chunks) > 0:
-            _, memory_objs, starts, ends = zip(*reordered_chunks, strict=False)
-            self.gpu_connector.batched_to_gpu(
-                list(memory_objs), list(starts), list(ends), **kwargs
-            )
+        # Liang: 已将batched_to_gpu移动到_process_tokens_internal中，
+        # 在每次batched_get后立即传输，以减少显存占用峰值
 
         # TODO(Jiayi): Remove the following for loop with batched operations
         # TODO(Jiayi): Need to refactor the `remove_after_retrieve` logic.
@@ -1488,6 +1485,10 @@ class LMCacheEngine:
         # NOTE(Jiayi): here we assume the retrieved memory_objs have
         # the same order as the lookup order.
         # TODO(Jiayi): hashing inside `process_tokens` can be skipped.
+        batch_memory_objs = []
+        batch_starts = []
+        batch_ends = []
+        
         for idx, (start, end, key) in enumerate(
             self.token_database.process_tokens(
                 tokens=tokens,
@@ -1500,6 +1501,17 @@ class LMCacheEngine:
             chunks.append((key, memory_obj, start, end))
             tot_kv_size += memory_obj.get_size()
             ret_mask[start:end] = True
+            
+            # Liang: 立即传输到GPU以减少显存占用峰值
+            batch_memory_objs.append(memory_obj)
+            batch_starts.append(start)
+            batch_ends.append(end)
+
+        # Liang: 将当前batch的所有memory_objs传输到GPU
+        if len(batch_memory_objs) > 0:
+            self.gpu_connector.batched_to_gpu(
+                batch_memory_objs, batch_starts, batch_ends, **kwargs
+            )
 
         # NOTE: free the memory objects that are not hit.
         for unused_mem_obj in memory_objs[len(chunks) :]:
@@ -1567,27 +1579,37 @@ class LMCacheEngine:
         last_failed_block_start = None
         for location, blocks in block_mapping.items():
             keys = [key for key, _, _ in blocks]
+            starts = [start for _, start, _ in blocks]
+            ends = [end for _, _, end in blocks]
+            
+            # Liang: 用于收集已传输到GPU的对象大小
+            transferred_sizes = []
+            kwargs_with_sizes = {**kwargs, 'transferred_sizes': transferred_sizes}
+            
+            # Liang: 传递gpu_connector和start/end信息，以便在deserialize后立即传输到GPU
             memory_objs = self.storage_manager.batched_get(
                 keys=keys,
                 location=location,
+                gpu_connector=self.gpu_connector,
+                starts=starts,
+                ends=ends,
+                **kwargs_with_sizes
             )
             assert memory_objs is not None, (
                 "Failed to get memory objects from storage backend"
             )
-
+            
             for (key, start, end), memory_obj in zip(blocks, memory_objs, strict=False):
                 if memory_obj is None:
-                    logger.warning(
-                        "The cache block is in the storage, but it can't be retrieved"
-                    )
-                    if (
-                        last_failed_block_start is None
-                        or last_failed_block_start < start
-                    ):
-                        last_failed_block_start = start
-                    break
+                    # Liang: None表示数据已在remote_backend中传输到GPU并释放
+                    # 这是正常情况，不是错误，跳过即可
+                    logger.debug(f"Memory object for key {key} was transferred to GPU and released in remote_backend")
+                    continue
                 reordered_chunks.append((key, memory_obj, start, end))
                 tot_kv_size += memory_obj.get_size()
+            
+            # Liang: 将已传输对象的大小加入统计
+            tot_kv_size += sum(transferred_sizes)
 
         if last_failed_block_start is not None:
             ret_mask[last_failed_block_start:] = False

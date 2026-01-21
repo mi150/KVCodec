@@ -182,8 +182,8 @@ class LMCServerConnector(RemoteConnector):
         if duration > 0:
             bandwidth = received / duration / (1024 * 1024)  # MB/s
             logger.info(f"Received all data: {received} bytes in {duration:.6f} seconds (Bandwidth: {bandwidth:.2f} MB/s)")
-            with open("/data/miliang/vllm-10.2/LMCache/examples/cachegen/time_1gbps.txt", "a") as f:
-                f.write(f"Received all data: {received} bytes in {duration:.6f} seconds (Bandwidth: {bandwidth:.2f} MB/s)\n")
+            # with open("/data/miliang/vllm-10.2/LMCache/examples/cachegen/time_1gbps.txt", "a") as f:
+            #     f.write(f"Received all data: {received} bytes in {duration:.6f} seconds (Bandwidth: {bandwidth:.2f} MB/s)\n")
         else:
             logger.info(f"Received all data: {received} bytes in {duration:.6f} seconds (Duration too short to calculate bandwidth)")
         return memory_obj
@@ -283,15 +283,6 @@ class LMCServerConnector(RemoteConnector):
         except Exception as e:
             logger.info(f"Error in put: {e}")
             raise
-            # 分块发送数据以应用带宽限制
-            # chunk_size = 65536  # 64KB per chunk
-            # total_sent = 0
-            # while total_sent < len(kv_bytes):
-            #     end = min(total_sent + chunk_size, len(kv_bytes))
-            #     chunk = kv_bytes[total_sent:end]
-            #     await self.loop.sock_sendall(self.client_socket, chunk)
-                
-            #     total_sent = end
 
     # TODO(Jiayi): This should be an async function
     # Liang: 修改get方法，添加layer_idx参数，支持layer-wise执行
