@@ -793,9 +793,9 @@ class LMCacheEngine:
                                 videos_bytes, tensor_shape, max_key_tensor, max_value_tensor, reshape_params = deserializer._deserialize_videos_with_metadata(serialized_data)
                                 
                                 chunk_data = (key, videos_bytes, tensor_shape, max_key_tensor, max_value_tensor, reshape_params, start, end)
-                                logger.info(f"Successfully fetched serialized data for key {key} layer {layer_idx}, "
-                                           f"max_key.shape={max_key_tensor.shape}, max_value.shape={max_value_tensor.shape}, "
-                                           f"reshape_params={reshape_params}")
+                                # logger.info(f"Successfully fetched serialized data for key {key} layer {layer_idx}, "
+                                        #    f"max_key.shape={max_key_tensor.shape}, max_value.shape={max_value_tensor.shape}, "
+                                        #    f"reshape_params={reshape_params}")
                                 
                                 # 立即提交到线程池进行解压缩
                                 video_idx = layer_idx

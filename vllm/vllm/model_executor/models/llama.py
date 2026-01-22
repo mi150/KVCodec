@@ -96,7 +96,7 @@ def _wait_for_layer_deserialization(layer_idx: int, need_wait: bool) -> bool:
     
     # Double check (should_wait_for_deserialize already checked this, but be defensive)
     if deserialize_signal is None or request_id is None:
-        logger.info(f"[PIPELINE] No deserialize signal or request id, skipping wait for layer {layer_idx}")
+        # logger.info(f"[PIPELINE] No deserialize signal or request id, skipping wait for layer {layer_idx}")
         return True
     
     # This blocking call only executes in eager mode (not during compilation)

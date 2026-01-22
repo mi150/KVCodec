@@ -150,10 +150,10 @@ class KVCodecDeserializer(Deserializer):
             'padded_length_in_repeat': header_data[6+num_videos+11]
         }
         
-        logger.info(f"Deserializing: num_videos={num_videos}, shape={tensor_shape}, "
-                   f"video_lengths={video_lengths}, "
-                   f"max_key_size={max_key_size}, max_value_size={max_value_size}, "
-                   f"reshape_params={reshape_params}")
+        # logger.info(f"Deserializing: num_videos={num_videos}, shape={tensor_shape}, "
+        #            f"video_lengths={video_lengths}, "
+        #            f"max_key_size={max_key_size}, max_value_size={max_value_size}, "
+        #            f"reshape_params={reshape_params}")
         
         # 从数据部分提取 max tensors
         offset = header_size
@@ -187,9 +187,9 @@ class KVCodecDeserializer(Deserializer):
             videos_bytes.append(video_data)
             offset += length
         
-        logger.info(f"Deserialized {len(videos_bytes)} videos, "
-                   f"max_key.shape={max_key_tensor.shape}, "
-                   f"max_value.shape={max_value_tensor.shape}")
+        # logger.info(f"Deserialized {len(videos_bytes)} videos, "
+                #    f"max_key.shape={max_key_tensor.shape}, "
+                #    f"max_value.shape={max_value_tensor.shape}")
         
         return videos_bytes, tensor_shape, max_key_tensor, max_value_tensor, reshape_params
     

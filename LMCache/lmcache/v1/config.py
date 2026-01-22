@@ -101,7 +101,7 @@ _CONFIG_DEFINITIONS: dict[str, dict[str, Any]] = {
         "default": True,
         "env_converter": _to_bool,
     },
-    "max_local_cpu_size": {"type": float, "default": 50.0, "env_converter": float},
+    "max_local_cpu_size": {"type": float, "default": 100.0, "env_converter": float},
     "local_disk": {
         "type": Optional[str],
         "default": None,
@@ -292,7 +292,7 @@ _CONFIG_DEFINITIONS: dict[str, dict[str, Any]] = {
         "default": True,
         "env_converter": _to_bool,
     },
-    "blocking_timeout_secs": {"type": int, "default": 10, "env_converter": int},
+    "blocking_timeout_secs": {"type": int, "default": 9999, "env_converter": int},
     "external_lookup_client": {
         "type": Optional[str],
         "default": None,

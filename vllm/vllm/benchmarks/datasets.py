@@ -557,15 +557,37 @@ class RandomDataset(BenchmarkDataset):
         # Read the line from the JSONL file based on input_len
         # jinghan: 修改读取数据逻辑：10k长度读第1行，20k长度读第2行，30k长度读第3行，以此类推
         # random-input-len为10000时input_len为9999
-        jsonl_path = "/data/miliang/KV_Compression/exp_accuracy/LVEval/LVEval/dataset/hotpotwikiqa_mixup/hotpotwikiqa_mixup_256k.jsonl" #124行
-        line_number = (input_len + 9999) // 10000  # 例如: 9999->1, 19999->2, 29999->3 
+        # inner_seq = ((offset + index + np.arange(input_len)) 
+        #     % vocab_size).tolist()
+        # token_sequence = prefix_token_ids + inner_seq
+
+        # # Decode, then re-encode and truncate to preserve token count invariants
+        # prompt = tokenizer.decode(token_sequence) 
+        # total_input_len = prefix_len + int(input_len)
+
+        # re_encoded_sequence = tokenizer.encode(
+        #     prompt, add_special_tokens=False)[:total_input_len]
+        # prompt = tokenizer.decode(re_encoded_sequence)
+        # total_input_len = len(re_encoded_sequence)
+        # return prompt, total_input_len
+        # jsonl_path = "/data/miliang/vllm-10.2/hotpotwikiqa_mixup_256k.jsonl" #124行
+        # line_number = (input_len + 1) // 10000  # 例如: 9999->1, 19999->2, 29999->3 
+        # with open(jsonl_path, 'r', encoding='utf-8') as f:
+        #     for i in range(line_number):
+        #         line = f.readline()
+        #         if not line: # 如果文件行数不够，循环回第一行
+        #             f.seek(0)
+        #             line = f.readline()
+        #     data = json.loads(line)
+        jsonl_path = "/data/miliang/vllm-10.2/LMCache/examples/cachegen/trace/hotpotwikiqa_mixup_256k.jsonl"
+        lines = []
         with open(jsonl_path, 'r', encoding='utf-8') as f:
-            for i in range(line_number):
+            for _ in range(2):
                 line = f.readline()
-                if not line: # 如果文件行数不够，循环回第一行
-                    f.seek(0)
-                    line = f.readline()
-            data = json.loads(line)
+                if not line:
+                    break
+                lines.append(line.strip())
+        data = lines
         # Add input_len as prefix to the prompt
         # 将 input_len 向下取整到最近的万位，例如20010->20000
         prompt = f"{data}"
@@ -1042,7 +1064,7 @@ def add_dataset_parser(parser: FlexibleArgumentParser):
         default="random",
         choices=[
             "sharegpt", "burstgpt", "sonnet", "random", "random-mm", "hf", 
-            "custom", "prefix_repetition", "spec_bench"
+            "custom", "prefix_repetition", "spec_bench", "long_context"
         ],
         help="Name of the dataset to benchmark on.",
     )
@@ -1336,6 +1358,51 @@ def add_dataset_parser(parser: FlexibleArgumentParser):
         "repetition dataset.",
     )
 
+    long_context_group = parser.add_argument_group(
+        "long context dataset options")
+    long_context_group.add_argument(
+        "--long-context-data-jsonl-path",
+        type=str,
+        default="/data/miliang/KV_Compression/exp_accuracy/LVEval/LVEval/dataset/hotpotwikiqa_mixup/hotpotwikiqa_mixup_256k.jsonl",
+        help="Path to the data JSONL file for long context dataset. "
+        "Each line should contain a JSON object with a 'text' field.",
+    )
+    long_context_group.add_argument(
+        "--long-context-trace-jsonl-path",
+        type=str,
+        default="/data/miliang/vllm-10.2/LMCache/examples/cachegen/trace/conversation_trace.jsonl",
+        help="Path to the trace JSONL file for long context dataset. "
+        "Each line should contain timestamp, input_length, output_length, etc.",
+    )
+    long_context_group.add_argument(
+        "--long-context-mode",
+        type=str,
+        default="request",
+        choices=["save", "request"],
+        help="Mode for long context dataset. 'save' mode generates cache requests, "
+        "'request' mode generates mixed cached and uncached requests.",
+    )
+    long_context_group.add_argument(
+        "--long-context-num-remote-prompts",
+        type=int,
+        default=10,
+        help="Number of remote prompts to cache (save mode) or use from cache (request mode).",
+    )
+    long_context_group.add_argument(
+        "--long-context-max-input-len",
+        type=int,
+        default=200000,
+        help="Maximum input length for long context dataset. "
+        "Lengths are discretized to 10k units (e.g., 10k, 20k, ..., max_input_len).",
+    )
+    long_context_group.add_argument(
+        "--long-context-min-input-len",
+        type=int,
+        default=10000,
+        help="Minimum input length for long context dataset. "
+        "Lengths are discretized to 10k units.",
+    )
+
 
 def get_samples(args, tokenizer) -> list[SampleRequest]:
 
@@ -1549,6 +1616,21 @@ def get_samples(args, tokenizer) -> list[SampleRequest]:
                 output_len=args.prefix_repetition_output_len,
                 request_id_prefix=args.request_id_prefix,
                 no_oversample=args.no_oversample,
+            ),
+            "long_context":
+            lambda: LongContextDataset(
+                data_jsonl_path=args.long_context_data_jsonl_path,
+                trace_jsonl_path=args.long_context_trace_jsonl_path,
+                mode=args.long_context_mode,
+                random_seed=args.seed,
+            ).sample(
+                tokenizer=tokenizer,
+                num_requests=args.num_prompts,
+                num_remote_prompts=args.long_context_num_remote_prompts,
+                max_input_len=args.long_context_max_input_len,
+                min_input_len=args.long_context_min_input_len,
+                request_rate=args.request_rate,
+                request_id_prefix=args.request_id_prefix,
             ),
         }
 
@@ -2658,3 +2740,326 @@ class PrefixRepetitionRandomDataset(BenchmarkDataset):
 
         random.shuffle(requests)
         return requests
+
+
+class LongContextDataset(BenchmarkDataset):
+    """
+    长文本数据集，用于缓存场景的基准测试。
+    
+    支持两种模式：
+    - save: 保存模式，按顺序从 data jsonl 读取并标记缓存项
+    - request: 请求模式，混合已缓存和未缓存的请求
+    
+    特性：
+    - 从 data jsonl 文件读取文本内容
+    - 从 trace jsonl 文件读取时间戳信息
+    - 输入长度离散化为 10k 单位 (10k, 20k, ..., max_input_len)
+    - 根据 request_rate 控制请求到达时间
+    """
+    
+    DEFAULT_MAX_INPUT_LEN = 200000  # 200k
+    DEFAULT_MIN_INPUT_LEN = 10000   # 10k
+    DEFAULT_DISCRETIZATION_UNIT = 10000  # 10k
+    DEFAULT_OUTPUT_LEN = 500
+    
+    def __init__(
+        self,
+        data_jsonl_path: str,
+        trace_jsonl_path: str,
+        mode: str = "save",  # "save" or "request"
+        **kwargs
+    ) -> None:
+        super().__init__(**kwargs)
+        self.data_jsonl_path = data_jsonl_path
+        self.trace_jsonl_path = trace_jsonl_path
+        self.mode = mode
+        self._rng = np.random.default_rng(self.random_seed)
+        
+        # 加载 data jsonl 文件
+        self.data_entries = []
+        with open(data_jsonl_path, 'r', encoding='utf-8') as f:
+            for line in f:
+                if line.strip():
+                    self.data_entries.append(json.loads(line))
+        
+        # 加载 trace jsonl 文件
+        self.trace_entries = []
+        with open(trace_jsonl_path, 'r', encoding='utf-8') as f:
+            for line in f:
+                if line.strip():
+                    self.trace_entries.append(json.loads(line))
+        
+        # 缓存列表 - 记录哪些输入长度已被缓存
+        self.cached_lengths = set()
+        self.cached_prompts = {}  # {length: prompt}
+        
+        logger.info(
+            f"Loaded {len(self.data_entries)} data entries and "
+            f"{len(self.trace_entries)} trace entries. Mode: {mode}"
+        )
+    
+    def sample(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        num_requests: int,
+        request_id_prefix: str = "",
+        num_remote_prompts: int = 10,
+        max_input_len: int = DEFAULT_MAX_INPUT_LEN,
+        min_input_len: int = DEFAULT_MIN_INPUT_LEN,
+        request_rate: float = 1.0,
+        **kwargs,
+    ) -> list[SampleRequest]:
+        """
+        采样请求。
+        
+        Args:
+            tokenizer: 分词器
+            num_requests: 请求总数
+            request_id_prefix: 请求 ID 前缀
+            num_remote_prompts: 需要缓存的远程 prompt 数量
+            max_input_len: 最大输入长度
+            min_input_len: 最小输入长度
+            request_rate: 请求到达率 (requests per second)
+        """
+        if self.mode == "save":
+            return self._sample_save_mode(
+                tokenizer=tokenizer,
+                num_requests=num_requests,
+                request_id_prefix=request_id_prefix,
+                num_remote_prompts=num_remote_prompts,
+                max_input_len=max_input_len,
+                min_input_len=min_input_len,
+                request_rate=request_rate,
+            )
+        elif self.mode == "request":
+            return self._sample_request_mode(
+                tokenizer=tokenizer,
+                num_requests=num_requests,
+                request_id_prefix=request_id_prefix,
+                num_remote_prompts=num_remote_prompts,
+                max_input_len=max_input_len,
+                min_input_len=min_input_len,
+                request_rate=request_rate,
+            )
+        else:
+            raise ValueError(f"Unknown mode: {self.mode}")
+    
+    def _discretize_length(self, length: int) -> int:
+        """将长度离散化到 10k 单位"""
+        return ((length + self.DEFAULT_DISCRETIZATION_UNIT - 1) 
+                // self.DEFAULT_DISCRETIZATION_UNIT 
+                * self.DEFAULT_DISCRETIZATION_UNIT)
+    
+    def _get_discrete_lengths(
+        self, 
+        min_len: int, 
+        max_len: int
+    ) -> list[int]:
+        """获取离散化的长度列表 (10k, 20k, 30k, ...)"""
+        min_discrete = self._discretize_length(min_len)
+        max_discrete = self._discretize_length(max_len)
+        return list(range(
+            min_discrete, 
+            max_discrete + self.DEFAULT_DISCRETIZATION_UNIT,
+            self.DEFAULT_DISCRETIZATION_UNIT
+        ))
+    
+    def _sample_save_mode(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        num_requests: int,
+        request_id_prefix: str,
+        num_remote_prompts: int,
+        max_input_len: int,
+        min_input_len: int,
+        request_rate: float,
+    ) -> list[SampleRequest]:
+        """
+        保存模式：按顺序从 data jsonl 读取相应长度的文本，
+        执行保存操作并记录缓存列表。
+        """
+        # 获取所有可能的离散化长度
+        discrete_lengths = self._get_discrete_lengths(min_input_len, max_input_len)
+        
+        # 从离散化长度中选择需要缓存的长度
+        num_to_cache = min(num_remote_prompts, len(discrete_lengths))
+        cached_lengths_list = self._rng.choice(
+            discrete_lengths, 
+            size=num_to_cache, 
+            replace=False
+        ).tolist()
+        
+        requests = []
+        
+        # 为每个需要缓存的长度创建请求
+        for idx, target_length in enumerate(sorted(cached_lengths_list)):
+            # 从 data jsonl 中读取相应的条目
+            data_idx = idx % len(self.data_entries)
+            data_entry = self.data_entries[data_idx]
+            
+            # 提取文本内容
+            if isinstance(data_entry, dict):
+                text = data_entry.get('text', str(data_entry))
+            else:
+                text = str(data_entry)
+            
+            # 对文本进行分词并截断到目标长度
+            encoded = tokenizer.encode(text, add_special_tokens=False)
+            if len(encoded) > target_length:
+                encoded = encoded[:target_length]
+            elif len(encoded) < target_length:
+                # 如果文本太短，重复填充
+                while len(encoded) < target_length:
+                    encoded = encoded + encoded
+                encoded = encoded[:target_length]
+            
+            prompt = tokenizer.decode(encoded)
+            actual_length = len(encoded)
+            
+            # 获取输出长度（从 trace 中获取或使用默认值）
+            output_len = self.DEFAULT_OUTPUT_LEN
+            if idx < len(self.trace_entries):
+                output_len = self.trace_entries[idx].get(
+                    'output_length', 
+                    self.DEFAULT_OUTPUT_LEN
+                )
+            
+            # 计算时间戳
+            timestamp = idx / request_rate if request_rate > 0 else 0
+            
+            # 记录已缓存的长度和 prompt
+            self.cached_lengths.add(target_length)
+            self.cached_prompts[target_length] = prompt
+            
+            requests.append(
+                SampleRequest(
+                    prompt=prompt,
+                    prompt_len=actual_length,
+                    expected_output_len=int(output_len),
+                    request_id=f"{request_id_prefix}save_{idx}_{int(time.time())}",
+                )
+            )
+        
+        logger.info(
+            f"Save mode: Created {len(requests)} cache requests. "
+            f"Cached lengths: {sorted(self.cached_lengths)}"
+        )
+        
+        return requests
+    
+    def _sample_request_mode(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        num_requests: int,
+        request_id_prefix: str,
+        num_remote_prompts: int,
+        max_input_len: int,
+        min_input_len: int,
+        request_rate: float,
+    ) -> list[SampleRequest]:
+        """
+        请求模式：混合已缓存和未缓存的请求。
+        未缓存的请求从 10k-30k 之间随机生成。
+        """
+        requests = []
+        
+        # 确定有多少请求使用缓存，多少不使用
+        num_cached_requests = min(num_remote_prompts, num_requests)
+        num_uncached_requests = num_requests - num_cached_requests
+        
+        # 创建已缓存的请求
+        cached_requests = []
+        if self.cached_prompts:
+            cached_lengths_list = list(self.cached_lengths)
+            for i in range(num_cached_requests):
+                # 随机选择一个已缓存的长度
+                target_length = self._rng.choice(cached_lengths_list)
+                prompt = self.cached_prompts[target_length]
+                
+                # 从 trace 中获取输出长度
+                trace_idx = i % len(self.trace_entries)
+                output_len = self.trace_entries[trace_idx].get(
+                    'output_length',
+                    self.DEFAULT_OUTPUT_LEN
+                )
+                
+                cached_requests.append(
+                    SampleRequest(
+                        prompt=prompt,
+                        prompt_len=target_length,
+                        expected_output_len=int(output_len),
+                        request_id=f"{request_id_prefix}cached_{i}_{int(time.time())}",
+                    )
+                )
+        else:
+            logger.warning(
+                "No cached prompts available. "
+                "Run in 'save' mode first to populate cache."
+            )
+        
+        # 创建未缓存的请求 (10k-30k 随机长度)
+        uncached_requests = []
+        for i in range(num_uncached_requests):
+            # 在 10k-30k 之间随机选择长度，并离散化
+            random_length = self._rng.integers(10000, 30001)
+            target_length = self._discretize_length(random_length)
+            
+            # 生成随机 token 序列
+            vocab_size = tokenizer.vocab_size
+            token_ids = self._rng.integers(
+                0, 
+                vocab_size, 
+                size=target_length
+            ).tolist()
+            
+            prompt = tokenizer.decode(token_ids)
+            
+            # 重新编码以确保长度准确
+            encoded = tokenizer.encode(prompt, add_special_tokens=False)
+            if len(encoded) > target_length:
+                encoded = encoded[:target_length]
+            prompt = tokenizer.decode(encoded)
+            actual_length = len(encoded)
+            
+            # 从 trace 中获取输出长度
+            trace_idx = i % len(self.trace_entries)
+            output_len = self.trace_entries[trace_idx].get(
+                'output_length',
+                self.DEFAULT_OUTPUT_LEN
+            )
+            
+            uncached_requests.append(
+                SampleRequest(
+                    prompt=prompt,
+                    prompt_len=actual_length,
+                    expected_output_len=int(output_len),
+                    request_id=f"{request_id_prefix}uncached_{i}_{int(time.time())}",
+                )
+            )
+        
+        # 合并并随机打乱请求
+        all_requests = cached_requests + uncached_requests
+        self._rng.shuffle(all_requests)
+        
+        # 根据 request_rate 和 trace 中的 timestamp 分配时间戳
+        for i, req in enumerate(all_requests):
+            # 优先使用 trace 中的 timestamp，否则根据 request_rate 计算
+            if i < len(self.trace_entries):
+                trace_entry = self.trace_entries[i]
+                # trace 中的 timestamp 可以作为相对时间
+                # 这里我们不直接使用，而是按照 request_rate 生成
+            
+            # 根据 request_rate 计算到达时间
+            # 使用指数分布模拟泊松过程
+            if request_rate > 0:
+                interval = self._rng.exponential(1.0 / request_rate)
+            else:
+                interval = 0
+        
+        logger.info(
+            f"Request mode: Created {len(cached_requests)} cached requests "
+            f"and {len(uncached_requests)} uncached requests. "
+            f"Total: {len(all_requests)}"
+        )
+        
+        return all_requests

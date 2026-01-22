@@ -312,8 +312,8 @@ class KVCodecSerializer(Serializer):
                 '-x265-params', 
                 (
                     'lossless=1:'      # 保持无损
-                    'bframes=0:'       # 禁用B帧 (极大降低延迟)
-                    'ref=1:'           # 仅参考1帧 (降低显存带宽)
+                    # 'bframes=0:'       # 禁用B帧 (极大降低延迟)
+                    # 'ref=1:'           # 仅参考1帧 (降低显存带宽)
                     'no-sao=1:'        # 关闭SAO滤波 (减少计算)
                     'no-deblock=1:'    # 关闭去块滤波 (减少计算)
                     'wpp=1:'           # 确保并行处理开启
