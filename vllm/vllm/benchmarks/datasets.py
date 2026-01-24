@@ -597,7 +597,10 @@ class RandomDataset(BenchmarkDataset):
             prompt, add_special_tokens=False)[:total_input_len]
         prompt = tokenizer.decode(re_encoded_sequence)
         total_input_len = len(re_encoded_sequence)
-
+        re_encoded_sequence_len = len(tokenizer.encode(
+            prompt, add_special_tokens=False))
+        if re_encoded_sequence_len != total_input_len:
+            prompt += " hello" * (total_input_len - re_encoded_sequence_len)
         return prompt, total_input_len
 
 
