@@ -408,8 +408,8 @@ static GstPadProbeReturn on_frame_probed_direct(GstPad* pad, GstPadProbeInfo* in
     // 将 t 转换为 float32 以便计算
     t = t.to(at::kFloat);
     
-    // 获取 max_tensors
-    at::Tensor max_key = ctx->max_key_tensor.value();
+    // 获取 max_tensors (已经在正确的 GPU 上)
+    at::Tensor max_key = ctx->max_key_tensor.value();  // shape: [1] 或 [num_layers]
     at::Tensor max_value = ctx->max_value_tensor.value();
     
     // 反量化公式: original = (quantized - offset) * (max_value / C)
@@ -418,17 +418,18 @@ static GstPadProbeReturn on_frame_probed_direct(GstPad* pad, GstPadProbeInfo* in
     
     // t 的形状: [tokens_per_frame, 2, headnum, headdim]
     // 对于单层视频，使用对应层的 max 值
-    // 假设 max_key 和 max_value 已经是当前层的值（由 Python 端切片）
-    float max_k = max_key[0].item<float>();
-    float max_v = max_value[0].item<float>();
+    // 使用 GPU tensor 操作来避免 .item() 触发的 CUDA 同步
+    // max_key[0] 和 max_value[0] 保持在 GPU 上
+    at::Tensor max_k_tensor = max_key.index({0}).reshape({1, 1, 1}) / C;
+    at::Tensor max_v_tensor = max_value.index({0}).reshape({1, 1, 1}) / C;
     
     // 拆分 key 和 value
     at::Tensor t_key = t.select(1, 0);    // [tokens_per_frame, headnum, headdim]
     at::Tensor t_value = t.select(1, 1);  // [tokens_per_frame, headnum, headdim]
     
-    // 反量化
-    t_key = (t_key - offset) * (max_k / C);
-    t_value = (t_value - offset) * (max_v / C);
+    // 反量化 - 使用广播操作，全部在 GPU 上完成
+    t_key = (t_key - offset) * max_k_tensor;
+    t_value = (t_value - offset) * max_v_tensor;
     
     // 重新组合: [tokens_per_frame, 2, headnum, headdim]
     t = at::stack({t_key, t_value}, 1);

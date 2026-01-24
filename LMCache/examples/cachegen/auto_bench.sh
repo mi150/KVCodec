@@ -11,7 +11,7 @@ cd "$SCRIPT_DIR"
 BANDWIDTHS=(1000 3000 6000 10000 20000 40000 100000 200000)
 
 # 日志文件
-LOG_DIR="$SCRIPT_DIR/bench_logs_cachegen/llama"
+LOG_DIR="$SCRIPT_DIR/bench_logs_kvcodec/llama"
 mkdir -p "$LOG_DIR"
 MAIN_LOG="$LOG_DIR/auto_bench_$(date +%Y%m%d_%H%M%S).log"
 
@@ -131,7 +131,7 @@ warmup() {
         --goodput ttft:200 \
         --num-prompts 1 \
         --random_output_len 10 \
-        --random-input-len 10000 > "$warmup_log" 2>&1
+        --random-input-len 40000 > "$warmup_log" 2>&1
     
     if [ $? -eq 0 ]; then
         log "✅ Warmup完成"
@@ -218,6 +218,11 @@ main() {
     
     # 第二步：Warmup
     log "==== 步骤2: Warmup ===="
+    warmup
+    if [ $? -ne 0 ]; then
+        log "⚠️ Warmup失败，但继续测试"
+    fi
+
     warmup
     if [ $? -ne 0 ]; then
         log "⚠️ Warmup失败，但继续测试"

@@ -9,7 +9,9 @@ from gi.repository import Gst, GObject
 import lmcache.v1.storage_backend.naive_serde.ghetto_nvds_rgb as ghetto_nvds_rgb
 import threading
 import os
-os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
+# 注意：不要设置 CUDA_LAUNCH_BLOCKING=1，这会强制所有 CUDA 操作同步执行，
+# 严重影响多 GPU 并行解码性能
+# os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
 
 from typing import Any, Optional, Tuple
 # Third Party

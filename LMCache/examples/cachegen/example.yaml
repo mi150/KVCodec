@@ -1,5 +1,5 @@
 # lmcache.yaml
-chunk_size: 1024
+chunk_size: 40000
 local_cpu: False
 remote_url: "lm://localhost:65435"
-remote_serde: "cachegen" # if ours use kvcodec, if not use cachegen
+remote_serde: "kvcodec" # if ours use kvcodec, if not use cachegen

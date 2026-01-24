@@ -176,8 +176,8 @@ class LMCacheEngine:
         # Get max_workers from config, default to 5
         # TODO(Jinghan): 如果不好，可以改成6
         self.kvcodec_max_workers = config.extra_config.get(
-            "kvcodec_max_workers", 5
-        ) if config.extra_config else 5
+            "kvcodec_max_workers", 7
+        ) if config.extra_config else 7
         self.kvcodec_thread_pool = ThreadPoolExecutor(
             max_workers=self.kvcodec_max_workers,
             thread_name_prefix="kvcodec_decoder"
@@ -601,7 +601,7 @@ class LMCacheEngine:
         tokens: Union[torch.Tensor, list[int]],
         mask: Optional[torch.Tensor] = None,
         req_id: Optional[str] = None,
-        first_layer_callback: Optional[Callable[[str], None]] = None,
+        finish_callback: Optional[Callable[[str], None]] = None,
         deserialize_signal: Optional[Any] = None,
         **kwargs,
     ) -> torch.Tensor:
@@ -616,8 +616,8 @@ class LMCacheEngine:
         :param torch.Tensor tokens: The tokens of the corresponding KV caches.
         :param Optional[torch.Tensor] mask: The mask for the tokens.
         :param Optional[str] req_id: The request ID for tracking.
-        :param Optional[Callable[[str], None]] first_layer_callback: Callback 
-            function to be called after the first layer is loaded, with req_id 
+        :param Optional[Callable[[str], None]] finish_callback: Callback 
+            function to be called after the whole request is loaded, with req_id 
             as parameter.
         :param deserialize_signal: Optional signal manager for pipeline inference
         :param **kwargs: Additional arguments for the storage backend and GPU connector.
@@ -682,12 +682,14 @@ class LMCacheEngine:
             "remote_deserializer should be initialized in __init__ when remote_serde is set"
         deserializer = self.remote_deserializer
         
-        # Create event for first layer completion notification
-        # 用于后台线程通知主线程"第一层完成"，主线程在此做TP同步后再通知调度器
-        first_layer_ready_event = threading.Event()
-        
         # Step 3: Define background worker for layerwise decoding and transfer
-        def _layerwise_load_worker():
+        def _layerwise_load_worker(finish_callback: Callable[[str], None]):
+            """
+            Background worker for layerwise decoding and transfer.
+            
+            Args:
+                finish_callback: Callback function to be called after the whole request is loaded, with req_id as parameter.
+            """
             try:
                 # Since kvcodec packs 3 layers per video, we decode in groups of 3 layers
                 layers_per_video = 3
@@ -714,7 +716,7 @@ class LMCacheEngine:
                         # 获取完整的slot_mapping（不能切片，因为token_indices是相对于原始序列的）
                         full_slot_mapping = kwargs.get('slot_mapping', None)
                         if full_slot_mapping is None:
-                            logger.error("slot_mapping not found in kwargs")
+                            logger.info("slot_mapping not found in kwargs")
                             raise ValueError("slot_mapping is required for direct decoding")
                         
                         # 准备直接解码到paged memory的参数
@@ -750,7 +752,7 @@ class LMCacheEngine:
                         return True
                         
                     except Exception as e:
-                        logger.error(f"Error processing chunk {chunk_idx} for video {video_idx}: {e}", exc_info=True)
+                        logger.info(f"Error processing chunk {chunk_idx} for video {video_idx}: {e}", exc_info=True)
                         raise
                 
                 # 异步获取和处理数据
@@ -866,11 +868,9 @@ class LMCacheEngine:
                             deserialize_signal.set_layer_ready(req_id, layer_id)
                             # logger.info(f"[PIPELINE] Layer {layer_id} ready on GPU (direct decode) for request {req_id}")
                         
-                        # 对于第一个video的第一层，通知主线程（而不是直接调用callback）
-                        # 主线程会在收到通知后做TP同步，然后再调用callback通知调度器
-                        if (layer_id == 0 and video_idx == 0 and req_id is not None):
-                            first_layer_ready_event.set()
-                            logger.info(f"[PIPELINE] First layer completed, notifying main thread for request {req_id}")
+
+                finish_callback(req_id)
+                logger.info(f"[PIPELINE] Request {req_id} completed, notifying main thread for request {req_id}")
                 
                 # Clean up serialized memory objects
                 for memory_obj in memory_objs:
@@ -902,7 +902,7 @@ class LMCacheEngine:
                 )
                 
             except Exception as e:
-                logger.error(
+                logger.info(
                     f"Error in layerwise loading worker for request {req_id}: {e}",
                     exc_info=True,
                 )
@@ -916,35 +916,12 @@ class LMCacheEngine:
         # Step 4: Start background thread
         worker_thread = threading.Thread(
             target=_layerwise_load_worker,
+            args=(finish_callback,),
             name=f"lmcache_kvcodec_loader_{req_id}",
             daemon=True,
         )
         worker_thread.start()
         
-        # Step 5: Wait for first layer completion and do TP sync in main thread
-        # 在主线程等待第一层完成，然后做TP同步，保证所有TP ranks都完成后再通知调度器
-        if first_layer_callback is not None and req_id is not None:
-            logger.info(f"[TP-SYNC] Main thread waiting for first layer completion for request {req_id}")
-            # 等待后台线程完成第一层（设置超时避免无限等待）
-            if first_layer_ready_event.wait(timeout=120.0):
-                logger.info(f"[TP-SYNC] First layer completed, performing TP barrier for request {req_id}")
-                # 在主线程做TP barrier，确保所有TP ranks都完成了第一层
-                if _HAS_TP_GROUP:
-                    try:
-                        tp_size = get_tensor_model_parallel_world_size()
-                        if tp_size > 1:
-                            tp_group = get_tp_group()
-                            logger.info(f"[TP-SYNC] Rank waiting at barrier for first layer (request {req_id})")
-                            tp_group.barrier()
-                            logger.info(f"[TP-SYNC] All TP ranks completed first layer, notifying scheduler for request {req_id}")
-                    except Exception as e:
-                        logger.warning(f"[TP-SYNC] Failed to perform TP barrier for request {req_id}: {e}")
-                
-                # TP同步完成后，调用callback通知调度器
-                first_layer_callback(req_id)
-                logger.info(f"[PIPELINE] First layer callback triggered after TP sync for request {req_id}")
-            else:
-                logger.error(f"[TP-SYNC] Timeout waiting for first layer completion for request {req_id}")
         
         return ret_mask
 

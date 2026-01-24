@@ -143,7 +143,7 @@ class ClientMetaMessage:
     layer_idx: Optional[int] = None  # -1 means get all layers, >= 0 means get specific layer
 
     def serialize(self) -> bytes:
-        logger.info(f"Serializing ClientMetaMessage for key: {self.key}, command: {self.command}")
+        # logger.info(f"Serializing ClientMetaMessage for key: {self.key}, command: {self.command}")
         key_str = self.key.to_string()
         assert len(key_str) <= MAX_KEY_LENGTH, (
             f"Key length {len(key_str)} exceeds maximum {MAX_KEY_LENGTH}"
