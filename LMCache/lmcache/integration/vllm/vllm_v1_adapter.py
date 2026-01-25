@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.sched.output import NewRequestData
     from vllm.v1.request import Request
-
+import time
 logger = init_logger(__name__)
 
 
@@ -715,11 +715,13 @@ class LMCacheConnectorV1Impl:
         # Liang: 预分配 GPU buffer 用于 slot_mapping，避免动态 .cuda() 调用导致的 CUDA driver 锁阻塞
         # 使用 max_num_batched_tokens 作为最大大小
         max_tokens = vllm_config.scheduler_config.max_model_len
+        # 根据 TP rank 将 buffer 初始化到对应的显卡上
+        tp_rank = vllm_config.parallel_config.rank
         self._slot_mapping_buffer = torch.empty(
-            max_tokens, dtype=torch.long, device="cuda"
+            max_tokens, dtype=torch.long, device=f"cuda:{tp_rank}"
         )
         self._slot_mapping_buffer_size = max_tokens
-        logger.info(f"Pre-allocated slot_mapping buffer with size {max_tokens}")
+        logger.info(f"Pre-allocated slot_mapping buffer with size {max_tokens} on cuda:{tp_rank}")
 
     def _to_gpu_slot_mapping(self, slot_mapping: torch.Tensor) -> torch.Tensor:
         """将 slot_mapping 复制到预分配的 GPU buffer，避免 .cuda() 导致的 CUDA driver 锁阻塞。
@@ -903,8 +905,11 @@ class LMCacheConnectorV1Impl:
 
         tokens = request.token_ids
         # TODO: have a pre-allocated buffer to hold the slot_mappings
-        # Liang: 使用预分配 buffer 避免 CUDA driver 锁阻塞
+        t_start = time.perf_counter()
         slot_mapping = self._to_gpu_slot_mapping(request.slot_mapping)
+        t_end = time.perf_counter()
+        logger.info(f"Convert slot_mapping to GPU takes {(t_end - t_start) * 1000:.6f} msec")
+
         assert len(tokens) == len(slot_mapping)
 
         self._stats_monitor.update_interval_vllm_hit_tokens(
@@ -1095,8 +1100,7 @@ class LMCacheConnectorV1Impl:
                 assert isinstance(slot_mapping, torch.Tensor)
                 assert len(slot_mapping) == len(token_ids)
 
-                # Liang: 使用预分配 buffer 避免 CUDA driver 锁阻塞
-                slot_mapping = self._to_gpu_slot_mapping(slot_mapping)
+                slot_mapping = slot_mapping.cuda()
 
                 if self.kv_role == "kv_producer":
                     skip_leading_tokens = 0
@@ -1184,8 +1188,8 @@ class LMCacheConnectorV1Impl:
             assert isinstance(slot_mapping, torch.Tensor)
             assert len(slot_mapping) == len(token_ids)
 
-            # Liang: 使用预分配 buffer 避免 CUDA driver 锁阻塞
-            slot_mapping = self._to_gpu_slot_mapping(slot_mapping)
+            # TODO: have a pre-allocated buffer to hold the slot_mappings
+            slot_mapping = slot_mapping.cuda()
 
             skip_leading_tokens = save_spec.skip_leading_tokens
             if self.kv_role == "kv_producer":
