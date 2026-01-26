@@ -368,7 +368,7 @@ class Scheduler(SchedulerInterface):
                 # KVTransfer: skip request if still waiting for remote kvs.
                 if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:     
                     is_ready = self._update_waiting_for_remote_kv(request)
-                    # logger.info(f"Liang: {request.request_id} is_ready: {is_ready}")
+
                     if is_ready:
                         request.status = RequestStatus.WAITING
                         if self.remote_serde in ("kvcodec"):
@@ -567,7 +567,7 @@ class Scheduler(SchedulerInterface):
                     num_requests_in_remote_kv_state += 1
                     continue
                 # Liang: 如果remote_serde是kvcodec或cachegen，将请求状态设置为WAITING_FOR_REMOTE_KVS
-                elif self.remote_serde in ("kvcodec") and num_external_computed_tokens > 0 and self._get_execute_mode() == "layer-wise":
+                elif self.remote_serde in ("kvcodec") and num_external_computed_tokens > 0:
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
                     num_requests_in_remote_kv_state += 1
                 req_index += 1
@@ -730,7 +730,7 @@ class Scheduler(SchedulerInterface):
                     logger.info("Scheduled remote KV fetch for %s (load_kv_async)",
                                request.request_id)
                     break
-                elif self.remote_serde in ("kvcodec") and num_external_computed_tokens > 0 and self._get_execute_mode() == "layer-wise":
+                elif self.remote_serde in ("kvcodec") and num_external_computed_tokens > 0:
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
                     num_requests_in_remote_kv_state += 1
                     self.running.append(request)
