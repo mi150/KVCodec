@@ -475,12 +475,18 @@ class KVCodecSerializer(Serializer):
         logger.info(f"DEBUG ENCODER: head_num = {head_num}")
         tensor = tensor.view(3, original_length, head_num, 128)
         
-        if head_num < 8:  # Liang: head_num小于8，tp模式下，需要用dim补充head num
+        if head_num == 4:  # Liang: head_num小于8，tp模式下，需要用dim补充head num
             head_repeat_times = 16 // head_num if 'llama' in self.model_name else 8 // head_num
             # 将dim维度分为head_repeat_times份，然后在head num维度上拼接
             tensor = tensor.view(3, original_length, head_num, head_repeat_times, 128//head_repeat_times)
             tensor = tensor.view(3, original_length, head_num * head_repeat_times, 128//head_repeat_times)
-            height_repeat_times = 20
+            height_repeat_times = 40
+        elif head_num == 2:  # Liang: head_num小于8，tp模式下，需要用dim补充head num
+            head_repeat_times = 16 // head_num if 'llama' in self.model_name else 8 // head_num
+            # 将dim维度分为head_repeat_times份，然后在head num维度上拼接
+            tensor = tensor.view(3, original_length, head_num, head_repeat_times, 128//head_repeat_times)
+            tensor = tensor.view(3, original_length, head_num * head_repeat_times, 128//head_repeat_times)
+            height_repeat_times = 80
         else:
             head_repeat_times = -1  # 标记为不使用
             tensor = tensor.view(3, original_length, head_num//8, 8, 128)
@@ -518,7 +524,7 @@ class KVCodecSerializer(Serializer):
         
         # 根据 head_num 设置目标维度
         if head_num <= 8:
-            target_group_dim = 800
+            target_group_dim = 1200
         else:
             target_group_dim = 2000
         
