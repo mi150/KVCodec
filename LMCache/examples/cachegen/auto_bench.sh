@@ -11,13 +11,13 @@ cd "$SCRIPT_DIR"
 BANDWIDTHS=(1000 3000 6000 10000 20000 40000 100000 200000)
 
 # 日志文件
-LOG_DIR="$SCRIPT_DIR/bench_logs_kvcodec/llama"
+LOG_DIR="$SCRIPT_DIR/bench_logs_kvcodec/lwm"
 mkdir -p "$LOG_DIR"
 MAIN_LOG="$LOG_DIR/auto_bench_$(date +%Y%m%d_%H%M%S).log"
 
 # 定义接口和端口（与limit_port.sh保持一致）
 INTERFACE="lo"
-PORT="65435"
+PORT="65434"
 
 # 日志函数
 log() {
@@ -64,11 +64,11 @@ ensure_clean_env() {
     fi
     
     # 清理所有vllm进程
-    if pgrep -f "vllm serve" >/dev/null 2>&1; then
-        log "发现vllm残留进程，清理中..."
-        pkill -9 -f "vllm serve" 2>/dev/null
-        sleep 3
-    fi
+    # if pgrep -f "vllm serve" >/dev/null 2>&1; then
+    #     log "发现vllm残留进程，清理中..."
+    #     pkill -9 -f "vllm serve" 2>/dev/null
+    #     sleep 3
+    # fi
 }
 
 # 启动server（只启动一次）
@@ -125,13 +125,13 @@ warmup() {
     
     python -m vllm.entrypoints.cli.main bench serve \
         --request-rate 1 \
-        --model meta-llama/Llama-3.3-70B-Instruct \
+        --model LargeWorldModel/LWM-Text-Chat-1M \
         --port 8071 \
         --dataset-name random \
         --goodput ttft:200 \
         --num-prompts 1 \
         --random_output_len 10 \
-        --random-input-len 40000 > "$warmup_log" 2>&1
+        --random-input-len 20000 >> "$warmup_log" 2>&1
     
     if [ $? -eq 0 ]; then
         log "✅ Warmup完成"
