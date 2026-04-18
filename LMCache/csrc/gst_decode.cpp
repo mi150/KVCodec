@@ -6,11 +6,13 @@
 #include <torch/extension.h>
 
 #include <c10/cuda/CUDAGuard.h>
+#include <ATen/cuda/CUDAContext.h>
 
 #include <stdexcept>
 #include <string>
 #include <mutex>
 #include <atomic>
+#include <chrono>
 
 // DeepStream NvBufSurface
 #include <nvbufsurface.h>
@@ -27,7 +29,9 @@ static std::mutex gst_init_mutex;
 static std::atomic<bool> gst_initialized{false};
 
 // NvBufSurface操作互斥锁（NvBufSurfaceCopy不是线程安全的）
-static std::mutex nvbuf_mutex;
+// 按GPU分离，不同GPU的decode线程不再互相阻塞
+static constexpr int kMaxGpuCount = 8;
+static std::mutex nvbuf_mutex_per_gpu[kMaxGpuCount];
 
 // 确保GStreamer只初始化一次（线程安全）
 static void ensure_gst_init() {
@@ -161,6 +165,7 @@ struct DecodeContextDirect {
   int target_group_dim;
   int repeat_times;
   int chunk_length_per_repeat;
+  cudaStream_t decode_stream;
 
   std::pair<at::Tensor, at::Tensor> reverse_one_frame(const at::Tensor& frame) {
     // 基于新的 reshape 编码函数的逆向操作（使用回传的参数）
@@ -325,8 +330,8 @@ static at::Tensor buffer_to_image_tensor(GstBuffer* buf, int gpu_id) {
   // 使用互斥锁保护NvBufSurfaceCopy（不是线程安全的）
   int ret = 0;
   {
-    std::lock_guard<std::mutex> lock(nvbuf_mutex);
-    ret = NvBufSurfaceCopy(&source_copy, &target); // 使用修改后的副本进行拷贝
+    std::lock_guard<std::mutex> lock(nvbuf_mutex_per_gpu[gpu_id % kMaxGpuCount]);
+    ret = NvBufSurfaceCopy(&source_copy, &target);
   }
   
   free(source_copy.surfaceList);
@@ -391,8 +396,9 @@ static GstPadProbeReturn on_frame_probed_direct(GstPad* pad, GstPadProbeInfo* in
   GstBuffer* buf = GST_PAD_PROBE_INFO_BUFFER(info);
   if (!buf) return GST_PAD_PROBE_OK;
 
-  // 确保当前 CUDA 设备与解码/输出使用的 gpu_id 一致
-  c10::cuda::CUDAGuard device_guard(ctx->gpu_id);
+  // 设置专用CUDA stream，避免使用legacy default stream (stream 0)
+  at::cuda::CUDAStreamGuard stream_guard(
+      at::cuda::getStreamFromExternal(ctx->decode_stream, ctx->gpu_id));
 
   at::Tensor frame = buffer_to_image_tensor(buf, ctx->gpu_id);
   auto restored = ctx->reverse_one_frame(frame);
@@ -479,6 +485,76 @@ static gboolean on_eos(GstBus* bus, GstMessage* msg, gpointer user_data) {
 }
 
 } // namespace
+
+// 仅用于计数的 probe，供 profile 使用
+static GstPadProbeReturn on_frame_probed_count_only(GstPad* pad, GstPadProbeInfo* info, gpointer user_data) {
+  if (!(info->type & GST_PAD_PROBE_TYPE_BUFFER)) {
+    return GST_PAD_PROBE_OK;
+  }
+  int64_t* pcount = reinterpret_cast<int64_t*>(user_data);
+  (*pcount)++;
+  return GST_PAD_PROBE_OK;
+}
+
+std::string build_gst_decode_pipeline_desc(const std::string& video_file, int gpu_id) {
+  return std::string("filesrc location=") + video_file + " ! "
+      "qtdemux ! queue ! "
+      "h265parse ! queue ! "
+      "nvv4l2decoder gpu-id=" + std::to_string(gpu_id) + " ! queue ! "
+      "nvvideoconvert gpu-id=" + std::to_string(gpu_id) + " ! queue ! "
+      "video/x-raw(memory:NVMM) ! queue ! "
+      "fakesink name=fakesink sync=0 async=0";
+}
+
+std::pair<double, int64_t> run_gst_decode_profile(const std::string& video_file, int gpu_id) {
+  ensure_gst_init();
+
+  std::string pipeline_desc = build_gst_decode_pipeline_desc(video_file, gpu_id);
+
+  GError* err = nullptr;
+  GstElement* pipeline = gst_parse_launch(pipeline_desc.c_str(), &err);
+  if (!pipeline) {
+    std::string msg = err ? std::string(err->message) : std::string("failed to create pipeline");
+    if (err) g_error_free(err);
+    throw std::runtime_error(msg);
+  }
+
+  GstElement* fakesink = gst_bin_get_by_name(GST_BIN(pipeline), "fakesink");
+  if (!fakesink) {
+    gst_object_unref(pipeline);
+    throw std::runtime_error("failed to get fakesink");
+  }
+  GstPad* sink_pad = gst_element_get_static_pad(fakesink, "sink");
+  int64_t frame_count = 0;
+  gst_pad_add_probe(sink_pad, GST_PAD_PROBE_TYPE_BUFFER, on_frame_probed_count_only, &frame_count, nullptr);
+  gst_object_unref(sink_pad);
+  gst_object_unref(fakesink);
+
+  GMainContext* context = g_main_context_new();
+  g_main_context_push_thread_default(context);
+
+  GMainLoop* loop = g_main_loop_new(context, FALSE);
+  GstBus* bus = gst_element_get_bus(pipeline);
+  gst_bus_add_signal_watch(bus);
+  g_signal_connect(bus, "message::eos", G_CALLBACK(on_eos), loop);
+
+  auto t0 = std::chrono::steady_clock::now();
+  gst_element_set_state(pipeline, GST_STATE_PLAYING);
+  g_main_loop_run(loop);
+  auto t1 = std::chrono::steady_clock::now();
+
+  double duration_sec = std::chrono::duration<double>(t1 - t0).count();
+
+  gst_element_set_state(pipeline, GST_STATE_NULL);
+  g_main_loop_unref(loop);
+  gst_object_unref(bus);
+  gst_object_unref(pipeline);
+
+  g_main_context_pop_thread_default(context);
+  g_main_context_unref(context);
+
+  return {duration_sec, frame_count};
+}
 
 void decode_video_to_tensors_cpp(const std::string& video_file,
                                  at::Tensor output_buffer,
@@ -568,6 +644,8 @@ void decode_video_to_paged_memory_cpp(
 
   // 确保GStreamer已初始化（线程安全）
   ensure_gst_init();
+  cudaStream_t decode_stream;
+  cudaStreamCreate(&decode_stream);
 
   // 计算 bins (假设固定为 256，可以作为参数传入)
   int bins = 256;  // 默认量化 bins
@@ -635,7 +713,8 @@ void decode_video_to_paged_memory_cpp(
       .chunk_length = chunk_length,
       .target_group_dim = target_group_dim,
       .repeat_times = repeat_times,
-      .chunk_length_per_repeat = chunk_length_per_repeat
+      .chunk_length_per_repeat = chunk_length_per_repeat,
+      .decode_stream = decode_stream
   };
 
   std::string pipeline_desc =
@@ -679,13 +758,13 @@ void decode_video_to_paged_memory_cpp(
   g_main_loop_run(loop);
 
   gst_element_set_state(pipeline, GST_STATE_NULL);
+  cudaStreamSynchronize(decode_stream);
+  cudaStreamDestroy(decode_stream);
   g_main_loop_unref(loop);
   gst_object_unref(bus);
   gst_object_unref(pipeline);
-  
+
   // 清理线程的GMainContext
   g_main_context_pop_thread_default(context);
   g_main_context_unref(context);
 }
-
-
