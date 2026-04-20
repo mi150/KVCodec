@@ -19,11 +19,11 @@ class DecodeDispatcher:
     def __init__(self, num_workers: int, gpu_id: int, queue_maxsize: int = 64):
         self.gpu_id = gpu_id
         self.num_workers = num_workers
-        self.task_queue: mp.Queue = mp.Queue(maxsize=queue_maxsize)
-        self.result_queue: mp.Queue = mp.Queue()
-        self.workers: List[mp.Process] = []
 
         ctx = mp.get_context("spawn")
+        self.task_queue: mp.Queue = ctx.Queue(maxsize=queue_maxsize)
+        self.result_queue: mp.Queue = ctx.Queue()
+        self.workers: List[mp.Process] = []
         for i in range(num_workers):
             p = ctx.Process(
                 target=_decode_worker_main,

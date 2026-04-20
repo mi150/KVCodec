@@ -24,7 +24,7 @@ class DecodeTask:
     max_value_ipc_handle: Optional[Any] = None  # IpcHandle or None
     max_value_size: int = 0
     reshape_params: Optional[List[int]] = None
-    submit_time_ns: int = field(default_factory=time.time_ns)
+    submit_time_ns: int = field(default_factory=time.perf_counter_ns)
 
 
 @dataclass
