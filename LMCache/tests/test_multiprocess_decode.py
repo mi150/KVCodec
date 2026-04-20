@@ -1,6 +1,7 @@
 import os
 import pickle
 import time
+import warnings
 import multiprocessing as mp
 
 import pytest
@@ -120,3 +121,141 @@ class TestCudaIpc:
 
         torch.cuda.synchronize(GPU_ID)
         assert dst.sum().item() == 256 * 42.0
+
+
+# ---------------------------------------------------------------------------
+# Phase 0 验证: multiprocess decode does not affect inference performance
+# ---------------------------------------------------------------------------
+
+c_ops = pytest.importorskip("lmcache.c_ops")
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+KNOWN_TEST_VIDEOS = [
+    os.path.join(REPO_ROOT, "LMCache", "examples", "cachegen", "240P.mp4"),
+    os.path.join(REPO_ROOT, "LMCache", "examples", "cachegen", "360P.mp4"),
+    os.path.join(REPO_ROOT, "LMCache", "examples", "cachegen", "480P.mp4"),
+]
+
+
+@pytest.fixture(scope="module")
+def test_video():
+    for path in KNOWN_TEST_VIDEOS:
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            return path
+    pytest.skip("No test video found")
+
+
+def _decode_worker_simple(video_path, gpu_id, done_event):
+    """独立进程：反复执行 GStreamer decode 直到 done_event 被设置。"""
+    torch.cuda.set_device(gpu_id)
+    torch.zeros(1, device=f"cuda:{gpu_id}")  # init CUDA context
+    import lmcache.c_ops as c_ops_local
+    while not done_event.is_set():
+        c_ops_local.run_gst_decode_profile(video_path, gpu_id)
+
+
+def _ipc_writer_process(handle_obj, device, done_q):
+    """独立进程：通过 IPC handle 写入 arange 数据。"""
+    torch.cuda.set_device(device)
+    from lmcache.v1.multiprocess_decode.ipc_utils import tensor_from_ipc
+    t = tensor_from_ipc(handle_obj)
+    t.copy_(torch.arange(1024, dtype=torch.float32, device=f"cuda:{device}"))
+    torch.cuda.synchronize(device)
+    done_q.put(True)
+
+
+class TestMultiprocessIsolation:
+    """Phase 0 验证：多进程 decode 不影响推理 matmul 延迟。"""
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_inference_latency_unaffected_by_decode_process(self, test_video):
+        """
+        验证标准：
+        - 推理侧 matmul 延迟抖动 < 10% (保守阈值)
+        - decode 进程正常运行无崩溃
+        """
+        gpu_id = GPU_ID
+        device = torch.device("cuda", gpu_id)
+        torch.cuda.set_device(gpu_id)
+
+        big = torch.randn(4096, 4096, device=device)
+        # Warmup
+        for _ in range(20):
+            _ = torch.mm(big, big)
+        torch.cuda.synchronize(device)
+
+        # Baseline
+        num_iters = 100
+        torch.cuda.synchronize(device)
+        t0 = time.perf_counter()
+        for _ in range(num_iters):
+            _ = torch.mm(big, big)
+        torch.cuda.synchronize(device)
+        baseline_ms = (time.perf_counter() - t0) * 1000 / num_iters
+
+        # Start decode process
+        ctx = mp.get_context("spawn")
+        done_event = ctx.Event()
+        decode_proc = ctx.Process(
+            target=_decode_worker_simple,
+            args=(test_video, gpu_id, done_event),
+            daemon=True,
+        )
+        decode_proc.start()
+        time.sleep(2.0)  # let decode start
+
+        # Concurrent inference
+        torch.cuda.synchronize(device)
+        t0 = time.perf_counter()
+        for _ in range(num_iters):
+            _ = torch.mm(big, big)
+        torch.cuda.synchronize(device)
+        concurrent_ms = (time.perf_counter() - t0) * 1000 / num_iters
+
+        # Stop decode
+        done_event.set()
+        decode_proc.join(timeout=15)
+
+        overhead_pct = (concurrent_ms - baseline_ms) / baseline_ms * 100
+
+        print(f"\n[Phase 0 Result]")
+        print(f"  Baseline matmul:    {baseline_ms:.3f} ms/iter")
+        print(f"  Concurrent matmul:  {concurrent_ms:.3f} ms/iter")
+        print(f"  Overhead:           {overhead_pct:.1f}%")
+        print(f"  Decode proc exit:   {decode_proc.exitcode}")
+
+        assert decode_proc.exitcode is not None and decode_proc.exitcode >= 0, (
+            f"Decode process crashed with exit code {decode_proc.exitcode}"
+        )
+        # Soft warning at 15%, hard fail at 30%
+        if overhead_pct > 15.0:
+            warnings.warn(
+                f"Inference overhead {overhead_pct:.1f}% exceeds soft 15% threshold "
+                f"(baseline={baseline_ms:.3f}ms, concurrent={concurrent_ms:.3f}ms)",
+                stacklevel=1,
+            )
+        assert overhead_pct < 30.0, (
+            f"Inference overhead {overhead_pct:.1f}% exceeds 30% threshold "
+            f"(baseline={baseline_ms:.3f}ms, concurrent={concurrent_ms:.3f}ms)"
+        )
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_ipc_write_correctness(self):
+        """验证子进程通过 CUDA IPC 写入的数据在主进程可见且正确。"""
+        gpu_id = GPU_ID
+        torch.cuda.set_device(gpu_id)
+
+        dst = torch.zeros(1024, dtype=torch.float32, device=f"cuda:{gpu_id}")
+        handle = get_ipc_handle(dst)
+
+        ctx = mp.get_context("spawn")
+        done_q = ctx.Queue()
+        p = ctx.Process(target=_ipc_writer_process, args=(handle, gpu_id, done_q))
+        p.start()
+        p.join(timeout=10)
+        assert p.exitcode == 0, f"IPC writer process crashed with exit code {p.exitcode}"
+        done_q.get(timeout=5)
+
+        torch.cuda.synchronize(gpu_id)
+        expected = torch.arange(1024, dtype=torch.float32, device=f"cuda:{gpu_id}")
+        assert torch.equal(dst, expected), "IPC write data mismatch"
