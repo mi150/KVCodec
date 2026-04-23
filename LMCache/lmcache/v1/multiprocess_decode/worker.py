@@ -35,6 +35,10 @@ def _decode_worker_main(
 
     import lmcache.c_ops as c_ops
 
+    # Cache: open KV cache IPC handles once, reuse across tasks
+    kv_cache_tensors_cache = None  # List[torch.Tensor] per layer
+    kv_cache_pointers_cache = None  # int64 GPU tensor of child-local data_ptr()
+
     while True:
         task: Optional[DecodeTask] = task_queue.get()
         if task is None:  # sentinel: shutdown
@@ -47,9 +51,21 @@ def _decode_worker_main(
         try:
             # Open IPC handles to get GPU tensors
             t0 = time.perf_counter()
-            kv_cache_pointers = tensor_from_ipc(
-                task.kv_cache_pointers_ipc_handle, gpu_id
-            )
+
+            # Rebuild kv_cache_pointers from per-layer IPC handles (cached)
+            if kv_cache_tensors_cache is None:
+                kv_cache_tensors_cache = [
+                    tensor_from_ipc(h, gpu_id)
+                    for h in task.kv_cache_ipc_handles
+                ]
+                num_layers = len(kv_cache_tensors_cache)
+                ptrs_cpu = torch.tensor(
+                    [t.data_ptr() for t in kv_cache_tensors_cache],
+                    dtype=torch.int64,
+                )
+                kv_cache_pointers_cache = ptrs_cpu.to(f"cuda:{gpu_id}")
+
+            kv_cache_pointers = kv_cache_pointers_cache
             slot_mapping = tensor_from_ipc(
                 task.slot_mapping_ipc_handle, gpu_id
             )
@@ -101,9 +117,9 @@ def _decode_worker_main(
                 if os.path.exists(tmp_path):
                     os.unlink(tmp_path)
 
-            # Release IPC tensor references
+            # Release per-task IPC tensor references (not the cached KV ones)
             t0 = time.perf_counter()
-            del kv_cache_pointers, slot_mapping, max_key_tensor, max_value_tensor
+            del slot_mapping, max_key_tensor, max_value_tensor
             profile.ipc_close_ms = (time.perf_counter() - t0) * 1000
 
             profile.total_ms = (time.perf_counter() - t_start) * 1000

@@ -18,6 +18,8 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from lmcache.v1.multiprocess_decode import DecodeDispatcher
+
 # Third Party
 import torch
 
@@ -172,17 +174,11 @@ class LMCacheEngine:
             "force_store_wait", False
         )
 
-        # Liang: 添加KVCodec video decoding thread pool管理
-        # Get max_workers from config, default to 5
-        # TODO(Jinghan): 如果不好，可以改成6
-        self.kvcodec_max_workers = config.extra_config.get(
-            "kvcodec_max_workers", 10
-        ) if config.extra_config else 10
-        self.kvcodec_thread_pool = ThreadPoolExecutor(
-            max_workers=self.kvcodec_max_workers,
-            thread_name_prefix="kvcodec_decoder"
-        )
-        logger.info(f"Created KVCodec thread pool with max_workers={self.kvcodec_max_workers}")
+        # Multi-process decode dispatcher (lazy init — needs CUDA context)
+        self.kvcodec_num_workers = config.extra_config.get(
+            "kvcodec_num_workers", 5
+        ) if config.extra_config else 5
+        self._decode_dispatcher: Optional[DecodeDispatcher] = None
 
         # Liang: 初始化serializer/deserializer缓存（仅在初始化时执行一次）
         # 优先使用RemoteBackend中已经创建好的serializer/deserializer，避免重复初始化
@@ -204,6 +200,17 @@ class LMCacheEngine:
         gc.collect()
         if not config.py_enable_gc:
             gc.disable()
+
+    @property
+    def decode_dispatcher(self) -> DecodeDispatcher:
+        if self._decode_dispatcher is None:
+            gpu_id = torch.cuda.current_device()
+            self._decode_dispatcher = DecodeDispatcher(
+                num_workers=self.kvcodec_num_workers,
+                gpu_id=gpu_id,
+            )
+            logger.info(f"Lazy-initialized DecodeDispatcher with {self.kvcodec_num_workers} workers on GPU {gpu_id}")
+        return self._decode_dispatcher
 
     def _get_serializer(self, method: str):
         """获取指定method的serializer，如果不存在则创建并缓存"""
@@ -684,209 +691,116 @@ class LMCacheEngine:
         
         # Step 3: Define background worker for layerwise decoding and transfer
         def _layerwise_load_worker(finish_callback: Callable[[str], None]):
-            """
-            Background worker for layerwise decoding and transfer.
-            
-            Args:
-                finish_callback: Callback function to be called after the whole request is loaded, with req_id as parameter.
-            """
             try:
-                # Since kvcodec packs 3 layers per video, we decode in groups of 3 layers
                 layers_per_video = 3
                 num_videos = (self.num_layers + layers_per_video - 1) // layers_per_video
-                
-                # Use scheduler to determine number of workers
-                num_workers = self._kvcodec_scheduler(num_videos)
-                
+
                 logger.info(f"Starting layerwise decode for request {req_id}, "
-                           f"{self.num_layers} layers, {num_videos} videos, "
-                           f"using {num_workers} workers")
-                
-                # 定义处理单个chunk的函数
-                def _process_single_chunk(video_idx: int, chunk_idx: int, chunk_data: tuple):
-                    """处理单个video的单个chunk：解码并传输到GPU"""
-                    try:
-                        start_layer = video_idx * layers_per_video
-                        end_layer = min(start_layer + layers_per_video, self.num_layers)
-                        
-                        key, videos_bytes, tensor_shape, max_key_tensor, max_value_tensor, reshape_params, start, end = chunk_data
-                        
-                        # logger.info(f"Processing chunk {chunk_idx} for video {video_idx}, layers {start_layer} to {end_layer-1} for request {req_id}")
-                        
-                        # 获取完整的slot_mapping（不能切片，因为token_indices是相对于原始序列的）
-                        full_slot_mapping = kwargs.get('slot_mapping', None)
-                        if full_slot_mapping is None:
-                            logger.info("slot_mapping not found in kwargs")
-                            raise ValueError("slot_mapping is required for direct decoding")
-                        
-                        # 准备直接解码到paged memory的参数
-                        kv_cache_pointers = self.gpu_connector._initialize_pointers(
-                            self.gpu_connector.kvcaches
-                        )
-                        page_buffer_size = self.gpu_connector.page_buffer_size
-                        
-                        # 由于现在是按层存储，每层数据已包含该层的 max tensor
-                        # 不需要再切片，直接使用
-                        max_key_for_video = max_key_tensor
-                        max_value_for_video = max_value_tensor
-                        
-                        # Deserialize and directly decode to paged memory
-                        decoded_mem_obj = deserializer.deserialize(
-                            videos_bytes[0],
-                            tensor_shape,
-                            layer_start_idx=start_layer,
-                            req_id=req_id,
-                            deserialize_signal=deserialize_signal,
-                            kv_cache_pointers=kv_cache_pointers,
-                            slot_mapping=full_slot_mapping,
-                            page_buffer_size=page_buffer_size,
-                            max_key_tensor=max_key_for_video,
-                            max_value_tensor=max_value_for_video,
-                            reshape_params=reshape_params
-                        )
-                        
-                        # Clean up the decoded memory object
-                        if hasattr(decoded_mem_obj, 'ref_count_down'):
-                            decoded_mem_obj.ref_count_down()
-                        
-                        return True
-                        
-                    except Exception as e:
-                        logger.info(f"Error processing chunk {chunk_idx} for video {video_idx}: {e}", exc_info=True)
-                        raise
-                
-                # 异步获取和处理数据
+                           f"{self.num_layers} layers, {num_videos} videos (multiprocess)")
+
+                full_slot_mapping = kwargs.get('slot_mapping', None)
+                if full_slot_mapping is None:
+                    raise ValueError("slot_mapping is required for direct decoding")
+                gpu_id = torch.cuda.current_device()
+                slot_mapping_cuda = full_slot_mapping.to(f'cuda:{gpu_id}').contiguous()
+                kv_caches = self.gpu_connector.kvcaches
+                page_buffer_size = self.gpu_connector.page_buffer_size
+
+                task_ids = {}  # task_id -> video_idx
+                memory_objs = []
+                ipc_tensors = [slot_mapping_cuda]
+
                 t_fetch_start = time.perf_counter()
-                
-                async def _async_fetch_and_process():
-                    """异步获取数据并立即提交到线程池处理"""
-                    future_to_task = {}  # future -> (video_idx, chunk_idx, memory_obj)
-                    chunk_idx = 0
-                    num_chunks_per_video = {}  # 统计每个video有多少个chunks
-                    
-                    for location, blocks in block_mapping.items():
-                        keys = [key for key, _, _ in blocks]
-                        logger.info(f"[KVCODEC] Fetching data for {len(keys)} keys from {location}")
-                        # Get raw serialized data from storage backend
-                        backend = self.storage_manager.storage_backends.get(location)
-                        
-                        # 按顺序遍历每个key的每个layer
-                        for key, start, end in blocks:
-                            for layer_idx in range(num_videos):
-                                # logger.info(f"[KVCODEC] Fetching data for key {key}, layer {layer_idx}")
-                                
-                                # 在线程池中执行同步的get操作
-                                loop = asyncio.get_event_loop()
-                                memory_obj = await loop.run_in_executor(
-                                    None,  # 使用默认线程池
-                                    backend.batched_get_serialized_layer,
-                                    key,
-                                    layer_idx
-                                )
-                                
-                                if memory_obj is None:
-                                    logger.warning(f"Failed to get memory object for key {key}, layer {layer_idx}")
-                                    continue
-                                
-                                # 从 BytesBufferMemoryObj 获取序列化的 bytes 数据
-                                serialized_data = memory_obj.raw_data
-                                
-                                # 反序列化得到视频列表、tensor shape、max tensors 和 reshape参数
-                                videos_bytes, tensor_shape, max_key_tensor, max_value_tensor, reshape_params = deserializer._deserialize_videos_with_metadata(serialized_data)
-                                
-                                chunk_data = (key, videos_bytes, tensor_shape, max_key_tensor, max_value_tensor, reshape_params, start, end)
-                                # logger.info(f"Successfully fetched serialized data for key {key} layer {layer_idx}, "
-                                        #    f"max_key.shape={max_key_tensor.shape}, max_value.shape={max_value_tensor.shape}, "
-                                        #    f"reshape_params={reshape_params}")
-                                
-                                # 立即提交到线程池进行解压缩
-                                video_idx = layer_idx
-                                future = self.kvcodec_thread_pool.submit(
-                                    _process_single_chunk, 
-                                    video_idx, 
-                                    chunk_idx, 
-                                    chunk_data
-                                )
-                                future_to_task[future] = (video_idx, chunk_idx, memory_obj)
-                                
-                                # 统计每个video的chunks数量
-                                num_chunks_per_video[video_idx] = num_chunks_per_video.get(video_idx, 0) + 1
-                                chunk_idx += 1
-                    
-                    return future_to_task, num_chunks_per_video
-                
-                # 运行异步获取和处理
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                try:
-                    future_to_task, num_chunks_per_video = loop.run_until_complete(_async_fetch_and_process())
-                finally:
-                    loop.close()
-                
+
+                for location, blocks in block_mapping.items():
+                    backend = self.storage_manager.storage_backends.get(location)
+                    for key, start, end in blocks:
+                        for video_idx in range(num_videos):
+                            memory_obj = backend.batched_get_serialized_layer(key, video_idx)
+                            if memory_obj is None:
+                                logger.warning(f"Failed to get memory object for key {key}, layer {video_idx}")
+                                continue
+
+                            serialized_data = memory_obj.raw_data
+                            videos_bytes, tensor_shape, max_key_tensor, max_value_tensor, reshape_params = \
+                                deserializer._deserialize_videos_with_metadata(serialized_data)
+
+                            _, _num_layers, num_tokens, num_heads, head_size = tensor_shape
+                            start_layer = video_idx * layers_per_video
+                            end_layer = min(start_layer + layers_per_video, self.num_layers)
+
+                            max_key_cuda = None
+                            if max_key_tensor is not None:
+                                max_key_cuda = max_key_tensor.to(f'cuda:{gpu_id}').contiguous()
+                                ipc_tensors.append(max_key_cuda)
+                            max_value_cuda = None
+                            if max_value_tensor is not None:
+                                max_value_cuda = max_value_tensor.to(f'cuda:{gpu_id}').contiguous()
+                                ipc_tensors.append(max_value_cuda)
+
+                            task_id = self.decode_dispatcher.submit_task(
+                                video_bytes=videos_bytes[0],
+                                kv_caches=kv_caches,
+                                slot_mapping=slot_mapping_cuda,
+                                st=start_layer,
+                                end=end_layer,
+                                seq_len=num_tokens,
+                                headnum=num_heads,
+                                headdim=head_size,
+                                page_buffer_size=page_buffer_size,
+                                max_key_tensor=max_key_cuda,
+                                max_value_tensor=max_value_cuda,
+                                reshape_params=reshape_params,
+                            )
+                            task_ids[task_id] = video_idx
+                            memory_objs.append(memory_obj)
+
                 t_fetch_end = time.perf_counter()
-                logger.info(f"[PROFILE] Async fetch and submit completed, cost {(t_fetch_end - t_fetch_start) * 1000:.2f} ms")
-                
-                # 收集所有memory_objs用于后续清理
-                memory_objs = [mem_obj for _, _, mem_obj in future_to_task.values()]
-                
-                if len(future_to_task) == 0:
+                logger.info(f"[PROFILE] Fetch and submit completed, cost {(t_fetch_end - t_fetch_start) * 1000:.2f} ms, "
+                           f"{len(task_ids)} tasks submitted")
+
+                if not task_ids:
                     logger.warning("No chunks were fetched and submitted")
                     return
-                
-                # 用于跟踪每个video的chunk完成情况
-                from collections import Counter
-                video_chunk_counter = Counter()
-                video_chunk_lock = threading.Lock()
-                completed_videos = set()  # 记录已完成的videos
-                
-                # 等待所有chunks完成，并按video粒度设置完成信号
-                for future in as_completed(future_to_task.keys()):
-                    video_idx, chunk_idx, _ = future_to_task[future]
-                    try:
-                        future.result()
-                        
-                        # 更新chunk计数器
-                        with video_chunk_lock:
-                            video_chunk_counter[video_idx] += 1
-                            completed_chunks = video_chunk_counter[video_idx]
-                            
-                            # 如果当前video的所有chunks都完成了，记录到completed_videos
-                            expected_chunks = num_chunks_per_video.get(video_idx, 0)
-                            if completed_chunks == expected_chunks:
-                                completed_videos.add(video_idx)
-                            
-                    except Exception as e:
-                        logger.error(f"Chunk {chunk_idx} processing failed for video {video_idx}: {e}", exc_info=True)
-                
+
+                results = self.decode_dispatcher.collect_results(
+                    count=len(task_ids), timeout=120.0
+                )
+
+                completed_videos = set()
+                for result in results:
+                    if result.success:
+                        video_idx = task_ids.get(result.task_id)
+                        if video_idx is not None:
+                            completed_videos.add(video_idx)
+                            logger.info(f"[PROFILE] Task {result.task_id} (video {video_idx}): "
+                                       f"queue={result.profile.queue_wait_ms:.1f}ms "
+                                       f"ipc_open={result.profile.ipc_open_ms:.1f}ms "
+                                       f"pipeline={result.profile.pipeline_ms:.1f}ms "
+                                       f"total={result.profile.total_ms:.1f}ms")
+                    else:
+                        logger.error(f"Decode task {result.task_id} failed: {result.error_msg}")
+
                 for video_idx in sorted(completed_videos):
                     start_layer = video_idx * layers_per_video
                     end_layer = min(start_layer + layers_per_video, self.num_layers)
-                    
-                    # 设置layer ready信号
                     for layer_id in range(start_layer, end_layer):
                         if deserialize_signal is not None and req_id is not None:
                             deserialize_signal.set_layer_ready(req_id, layer_id)
-                            # logger.info(f"[PIPELINE] Layer {layer_id} ready on GPU (direct decode) for request {req_id}")
-                        
 
                 finish_callback(req_id)
-                logger.info(f"[PIPELINE] Request {req_id} completed, notifying main thread for request {req_id}")
-                
-                # Clean up serialized memory objects
+                logger.info(f"[PIPELINE] Request {req_id} completed, "
+                           f"{len(completed_videos)}/{num_videos} videos decoded")
+
                 for memory_obj in memory_objs:
-                    if self.remove_after_retrieve and not self._is_passive():
-                        # Only remove after all videos are processed
-                        pass
                     memory_obj.ref_count_down()
-                
-                # Clean up keys after all videos are processed
+
                 if self.remove_after_retrieve and not self._is_passive():
                     for location, blocks in block_mapping.items():
                         keys = [key for key, _, _ in blocks]
                         for key in keys:
                             self.storage_manager.remove(key)
-                
-                # Log completion
+
                 onload_time = time.perf_counter() - t
                 retrieved_tokens = torch.sum(ret_mask)
                 self.stats_monitor.on_retrieve_finished(
@@ -900,14 +814,15 @@ class LMCacheEngine:
                     len(tokens),
                     onload_time * 1000,
                 )
-                
+
+                del ipc_tensors
+
             except Exception as e:
                 logger.info(
                     f"Error in layerwise loading worker for request {req_id}: {e}",
                     exc_info=True,
                 )
             finally:
-                # Clean up pipeline signal and request_id after function completes
                 from vllm.forward_context import set_signal_for_layer, set_request_id
                 set_signal_for_layer(None)
                 set_request_id(None)
@@ -1423,6 +1338,10 @@ class LMCacheEngine:
 
     def close(self) -> None:
         """Close the cache engine and free all the resources"""
+
+        if self._decode_dispatcher is not None:
+            self._decode_dispatcher.shutdown()
+            self._decode_dispatcher = None
 
         if self.lmcache_worker is not None:
             self.lmcache_worker.close()

@@ -7,11 +7,9 @@ from typing import Any, Optional, List
 class DecodeTask:
     task_id: str
     video_bytes: bytes
-    ipc_handle: Any  # IpcHandle or bytes
-    slot_mapping_ipc_handle: Any  # IpcHandle or bytes
+    slot_mapping_ipc_handle: Any  # IpcHandle
     slot_mapping_size: int
-    kv_cache_pointers_ipc_handle: Any  # IpcHandle or bytes
-    kv_cache_pointers_size: int
+    kv_cache_ipc_handles: List[Any]  # List[IpcHandle], one per KV cache layer
     st: int
     end: int
     seq_len: int

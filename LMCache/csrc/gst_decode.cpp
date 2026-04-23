@@ -14,6 +14,11 @@
 #include <atomic>
 #include <chrono>
 
+#include <semaphore.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
 // DeepStream NvBufSurface
 #include <nvbufsurface.h>
 // 颜色空间/格式转换
@@ -28,10 +33,35 @@ namespace {
 static std::mutex gst_init_mutex;
 static std::atomic<bool> gst_initialized{false};
 
-// NvBufSurface操作互斥锁（NvBufSurfaceCopy不是线程安全的）
-// 按GPU分离，不同GPU的decode线程不再互相阻塞
+// NvBufSurfaceCopy is not thread-safe AND not process-safe.
+// Use flock() on per-GPU lock files for cross-process serialization.
+// flock auto-releases on process death — no stale lock problem.
 static constexpr int kMaxGpuCount = 8;
-static std::mutex nvbuf_mutex_per_gpu[kMaxGpuCount];
+static int nvbuf_lock_fd[kMaxGpuCount] = {-1, -1, -1, -1, -1, -1, -1, -1};
+static std::once_flag nvbuf_lock_init_flag;
+
+static void init_nvbuf_locks() {
+  for (int i = 0; i < kMaxGpuCount; ++i) {
+    char path[128];
+    snprintf(path, sizeof(path), "/tmp/.lmcache_nvbuf_gpu%d.lock", i);
+    int fd = open(path, O_CREAT | O_RDWR, 0666);
+    if (fd < 0) {
+      fprintf(stderr, "WARNING: open(%s) failed, NvBufSurfaceCopy will be unprotected on GPU %d\n", path, i);
+    }
+    nvbuf_lock_fd[i] = fd;
+  }
+}
+
+static void nvbuf_lock(int gpu_id) {
+  std::call_once(nvbuf_lock_init_flag, init_nvbuf_locks);
+  int fd = nvbuf_lock_fd[gpu_id % kMaxGpuCount];
+  if (fd >= 0) flock(fd, LOCK_EX);
+}
+
+static void nvbuf_unlock(int gpu_id) {
+  int fd = nvbuf_lock_fd[gpu_id % kMaxGpuCount];
+  if (fd >= 0) flock(fd, LOCK_UN);
+}
 
 // 确保GStreamer只初始化一次（线程安全）
 static void ensure_gst_init() {
@@ -53,6 +83,7 @@ struct DecodeContext {
   int headnum;
   int headdim;
   int frame_count;
+  cudaStream_t decode_stream;
 
   std::pair<at::Tensor, at::Tensor> reverse_one_frame(const at::Tensor& frame) {
     // 基于新的 reshape 编码函数的逆向操作
@@ -278,70 +309,28 @@ static at::Tensor buffer_to_image_tensor(GstBuffer* buf, int gpu_id) {
   }
   const int height = static_cast<int>(p.height);
   const int width  = static_cast<int>(p.width);
-  const int rgb_pitch = width * 3;  // RGB 三通道
+  const int rgb_pitch = width * 3;  // RGB packed: width * 3 bytes per row
 
-  // 关键：创建源 surface 的副本并修改其参数（模拟 Python 版本的 __init__ + update_for_rgb）
-  NvBufSurface source_copy{};
-  NvBufSurfaceMemSet(&source_copy, -1, -1, 0);
-  source_copy.gpuId = surface->gpuId;
-  source_copy.batchSize = surface->batchSize;
-  source_copy.numFilled = surface->numFilled;
-  source_copy.isContiguous = surface->isContiguous;
-  source_copy.memType = surface->memType;
-
-  source_copy.surfaceList = static_cast<NvBufSurfaceParams*>(calloc(1, sizeof(NvBufSurfaceParams)));
-  if (!source_copy.surfaceList) {
-    gst_buffer_unmap(buf, &map);
-    throw std::runtime_error("Failed to allocate NvBufSurfaceParams for source_copy");
-  }
-
-  // 复制所有字段并修改 pitch 和 dataSize（模拟 Python 的 update_for_rgb）
-  source_copy.surfaceList[0] = surface->surfaceList[0];
-  source_copy.surfaceList[0].pitch = rgb_pitch;
-  source_copy.surfaceList[0].dataSize = rgb_pitch * height;
-  
-  // 在目标 CUDA 设备上分配 RGB 三通道所需的内存
+  // Allocate destination tensor on the target GPU
   auto opts = at::TensorOptions().device(at::kCUDA, gpu_id).dtype(at::kByte);
   at::Tensor dest2d = at::zeros({height, rgb_pitch}, opts);
 
-  // 构造指向 dest 设备内存的 NvBufSurface（目标 surface）
-  NvBufSurface target{};
-  NvBufSurfaceMemSet(&target, -1, -1, 0);
-  target.gpuId = gpu_id;
-  target.batchSize = 1;
-  target.numFilled = 1;
-  target.isContiguous = source_copy.isContiguous;
-  target.memType = source_copy.memType;
+  // The NVMM surface reports pitch=width (single-plane pitch) but the actual
+  // data is RGB packed with dataSize = height * width * 3. On dGPU, NVMM is
+  // plain CUDA device memory, so we can do a flat cudaMemcpy.
+  const void* src_ptr = p.dataPtr;
+  void* dst_ptr = dest2d.data_ptr<uint8_t>();
+  const size_t total_bytes = static_cast<size_t>(height) * static_cast<size_t>(rgb_pitch);
 
-  target.surfaceList = static_cast<NvBufSurfaceParams*>(calloc(1, sizeof(NvBufSurfaceParams)));
-  if (!target.surfaceList) {
-    free(source_copy.surfaceList);
-    gst_buffer_unmap(buf, &map);
-    throw std::runtime_error("Failed to allocate NvBufSurfaceParams for target");
-  }
+  cudaError_t err = cudaMemcpy(dst_ptr, src_ptr, total_bytes, cudaMemcpyDeviceToDevice);
 
-  // 从源副本拷贝所有字段（模拟 Python 的 struct_copy_from）
-  target.surfaceList[0] = source_copy.surfaceList[0];
-  // 设置目标的 pitch 和 dataSize（模拟 Python 的 mem_copy_from）
-  target.surfaceList[0].pitch = rgb_pitch;
-  target.surfaceList[0].dataSize = rgb_pitch * height;
-  target.surfaceList[0].dataPtr = reinterpret_cast<void*>(dest2d.data_ptr<uint8_t>());
-
-  // 使用互斥锁保护NvBufSurfaceCopy（不是线程安全的）
-  int ret = 0;
-  {
-    std::lock_guard<std::mutex> lock(nvbuf_mutex_per_gpu[gpu_id % kMaxGpuCount]);
-    ret = NvBufSurfaceCopy(&source_copy, &target);
-  }
-  
-  free(source_copy.surfaceList);
-  free(target.surfaceList);
   gst_buffer_unmap(buf, &map);
-  if (ret != 0) {
-    throw std::runtime_error("NvBufSurfaceCopy failed");
+  if (err != cudaSuccess) {
+    throw std::runtime_error(
+        std::string("cudaMemcpy2D failed: ") + cudaGetErrorString(err));
   }
 
-  // dest2d 已经是 [height, width*3] 的 RGB 数据，直接 reshape 成 [H, W, 3]
+  // dest2d is [height, width*3], reshape to [H, W, 3]
   at::Tensor rgb = dest2d.reshape({height, width, 3});
   return rgb;
 }
@@ -353,6 +342,9 @@ static GstPadProbeReturn on_frame_probed(GstPad* pad, GstPadProbeInfo* info, gpo
   auto* ctx = reinterpret_cast<DecodeContext*>(user_data);
   GstBuffer* buf = GST_PAD_PROBE_INFO_BUFFER(info);
   if (!buf) return GST_PAD_PROBE_OK;
+
+  at::cuda::CUDAStreamGuard stream_guard(
+      at::cuda::getStreamFromExternal(ctx->decode_stream, ctx->gpu_id));
 
   at::Tensor frame = buffer_to_image_tensor(buf, ctx->gpu_id);
   auto restored = ctx->reverse_one_frame(frame);
@@ -389,6 +381,7 @@ static GstPadProbeReturn on_frame_probed(GstPad* pad, GstPadProbeInfo* info, gpo
 
 // 新的回调函数：直接传输到paged memory
 static GstPadProbeReturn on_frame_probed_direct(GstPad* pad, GstPadProbeInfo* info, gpointer user_data) {
+  // return GST_PAD_PROBE_OK; // 先注释掉，等后续测试稳定后再删除旧的回调函数
   if (!(info->type & GST_PAD_PROBE_TYPE_BUFFER)) {
     return GST_PAD_PROBE_OK;
   }
@@ -484,6 +477,19 @@ static gboolean on_eos(GstBus* bus, GstMessage* msg, gpointer user_data) {
   return TRUE;
 }
 
+static gboolean on_error(GstBus* bus, GstMessage* msg, gpointer user_data) {
+  GMainLoop* loop = reinterpret_cast<GMainLoop*>(user_data);
+  GError* err = nullptr;
+  gchar* debug_info = nullptr;
+  gst_message_parse_error(msg, &err, &debug_info);
+  fprintf(stderr, "GStreamer pipeline error: %s (debug: %s)\n",
+          err->message, debug_info ? debug_info : "none");
+  g_error_free(err);
+  g_free(debug_info);
+  g_main_loop_quit(loop);
+  return TRUE;
+}
+
 } // namespace
 
 // 仅用于计数的 probe，供 profile 使用
@@ -537,6 +543,7 @@ std::pair<double, int64_t> run_gst_decode_profile(const std::string& video_file,
   GstBus* bus = gst_element_get_bus(pipeline);
   gst_bus_add_signal_watch(bus);
   g_signal_connect(bus, "message::eos", G_CALLBACK(on_eos), loop);
+  g_signal_connect(bus, "message::error", G_CALLBACK(on_error), loop);
 
   auto t0 = std::chrono::steady_clock::now();
   gst_element_set_state(pipeline, GST_STATE_PLAYING);
@@ -567,6 +574,9 @@ void decode_video_to_tensors_cpp(const std::string& video_file,
   // 确保GStreamer已初始化（线程安全）
   ensure_gst_init();
 
+  cudaStream_t decode_stream;
+  cudaStreamCreateWithFlags(&decode_stream, cudaStreamNonBlocking);
+
   DecodeContext ctx{
       .output_buffer = output_buffer,
       .st = st,
@@ -575,7 +585,8 @@ void decode_video_to_tensors_cpp(const std::string& video_file,
       .gpu_id = gpu_id,
       .headnum = headnum,
       .headdim = headdim,
-      .frame_count = 0};
+      .frame_count = 0,
+      .decode_stream = decode_stream};
 
   std::string pipeline_desc =
       std::string("filesrc location=") + video_file + " ! "
@@ -612,15 +623,18 @@ void decode_video_to_tensors_cpp(const std::string& video_file,
   GstBus* bus = gst_element_get_bus(pipeline);
   gst_bus_add_signal_watch(bus);
   g_signal_connect(bus, "message::eos", G_CALLBACK(on_eos), loop);
+  g_signal_connect(bus, "message::error", G_CALLBACK(on_error), loop);
 
   gst_element_set_state(pipeline, GST_STATE_PLAYING);
   g_main_loop_run(loop);
 
   gst_element_set_state(pipeline, GST_STATE_NULL);
+  cudaStreamSynchronize(decode_stream);
+  cudaStreamDestroy(decode_stream);
   g_main_loop_unref(loop);
   gst_object_unref(bus);
   gst_object_unref(pipeline);
-  
+
   // 清理线程的GMainContext
   g_main_context_pop_thread_default(context);
   g_main_context_unref(context);
@@ -645,7 +659,7 @@ void decode_video_to_paged_memory_cpp(
   // 确保GStreamer已初始化（线程安全）
   ensure_gst_init();
   cudaStream_t decode_stream;
-  cudaStreamCreate(&decode_stream);
+  cudaStreamCreateWithFlags(&decode_stream, cudaStreamNonBlocking);
 
   // 计算 bins (假设固定为 256，可以作为参数传入)
   int bins = 256;  // 默认量化 bins
@@ -753,6 +767,7 @@ void decode_video_to_paged_memory_cpp(
   GstBus* bus = gst_element_get_bus(pipeline);
   gst_bus_add_signal_watch(bus);
   g_signal_connect(bus, "message::eos", G_CALLBACK(on_eos), loop);
+  g_signal_connect(bus, "message::error", G_CALLBACK(on_error), loop);
 
   gst_element_set_state(pipeline, GST_STATE_PLAYING);
   g_main_loop_run(loop);

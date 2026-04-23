@@ -232,6 +232,7 @@ class KVCodecDeserializer(Deserializer):
             # 将reshape_params字典转换为int64 tensor
             # 顺序: [original_length, head_num, head_repeat_times, height_repeat_times, 
             #        chunk_length, target_group_dim, repeat_times, chunk_length_per_repeat]
+            # 必须使用 CPU tensor 或 list，C++ 端不处理 GPU tensor
             reshape_params_tensor = None
             if reshape_params is not None:
                 reshape_params_tensor = torch.tensor([
@@ -243,7 +244,7 @@ class KVCodecDeserializer(Deserializer):
                     reshape_params['target_group_dim'],
                     reshape_params['repeat_times'],
                     reshape_params['chunk_length_per_repeat']
-                ], dtype=torch.int64)
+                ], dtype=torch.int64, device='cpu')
             
             # 如果有 max tensors，传递它们用于反量化
             if max_key_tensor is not None and max_value_tensor is not None:
@@ -347,7 +348,7 @@ class KVCodecDeserializer(Deserializer):
         temp_file_path = None  # 记录临时文件路径
         _, num_layers, num_tokens, num_heads, head_size = tensor_shape
         
-
+        logger.info(f"Starting deserialization for layers")
         try:    
             # 确定要解码的层范围
             # 每个视频文件包含3层数据
