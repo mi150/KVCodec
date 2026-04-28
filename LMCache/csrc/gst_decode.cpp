@@ -288,32 +288,6 @@ struct DecodeContextDirect {
   }
 };
 
-struct DecodeContextSimple {
-    at::Tensor output_buffer;  // [num_frames, H, W, 3] uint8 CUDA
-    int gpu_id;
-    int frame_count;
-    cudaStream_t decode_stream;
-};
-
-static GstPadProbeReturn on_frame_probed_simple(
-    GstPad* pad, GstPadProbeInfo* info, gpointer user_data) {
-    if (!(info->type & GST_PAD_PROBE_TYPE_BUFFER))
-        return GST_PAD_PROBE_OK;
-
-    auto* ctx = reinterpret_cast<DecodeContextSimple*>(user_data);
-    GstBuffer* buf = GST_PAD_PROBE_INFO_BUFFER(info);
-    if (!buf) return GST_PAD_PROBE_OK;
-
-    at::cuda::CUDAStreamGuard stream_guard(
-        at::cuda::getStreamFromExternal(ctx->decode_stream, ctx->gpu_id));
-
-    at::Tensor frame = buffer_to_image_tensor(buf, ctx->gpu_id);
-    ctx->output_buffer[ctx->frame_count].copy_(frame);
-    ctx->frame_count += 1;
-
-    return GST_PAD_PROBE_OK;
-}
-
 static at::Tensor buffer_to_image_tensor(GstBuffer* buf, int gpu_id) {
   // 确保当前 CUDA 设备与解码/输出使用的 gpu_id 一致
   c10::cuda::CUDAGuard device_guard(gpu_id);
@@ -360,6 +334,38 @@ static at::Tensor buffer_to_image_tensor(GstBuffer* buf, int gpu_id) {
   // dest2d is [height, width*3], reshape to [H, W, 3]
   at::Tensor rgb = dest2d.reshape({height, width, 3});
   return rgb;
+}
+
+struct DecodeContextSimple {
+    at::Tensor output_buffer;  // [num_frames, H, W, 3] uint8 CUDA
+    int gpu_id;
+    int frame_count;
+    cudaStream_t decode_stream;
+};
+
+static GstPadProbeReturn on_frame_probed_simple(
+    GstPad* pad, GstPadProbeInfo* info, gpointer user_data) {
+    if (!(info->type & GST_PAD_PROBE_TYPE_BUFFER))
+        return GST_PAD_PROBE_OK;
+
+    auto* ctx = reinterpret_cast<DecodeContextSimple*>(user_data);
+    GstBuffer* buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    if (!buf) return GST_PAD_PROBE_OK;
+
+    if (ctx->frame_count >= ctx->output_buffer.size(0)) {
+        fprintf(stderr, "WARNING: frame_count %d exceeds output_buffer size %ld, skipping\n",
+                ctx->frame_count, ctx->output_buffer.size(0));
+        return GST_PAD_PROBE_OK;
+    }
+
+    at::cuda::CUDAStreamGuard stream_guard(
+        at::cuda::getStreamFromExternal(ctx->decode_stream, ctx->gpu_id));
+
+    at::Tensor frame = buffer_to_image_tensor(buf, ctx->gpu_id);
+    ctx->output_buffer[ctx->frame_count].copy_(frame);
+    ctx->frame_count += 1;
+
+    return GST_PAD_PROBE_OK;
 }
 
 static GstPadProbeReturn on_frame_probed(GstPad* pad, GstPadProbeInfo* info, gpointer user_data) {

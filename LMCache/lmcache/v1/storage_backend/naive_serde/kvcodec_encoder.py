@@ -864,7 +864,7 @@ class KVCodecSerializer(Serializer):
         return header + delta_key_bytes + delta_value_bytes + video_bytes
 
     def _serialize_llm265(self, tensor: torch.Tensor):
-        """LLM265 baseline: RTN INT8 quantization + grayscale H.265 (qp=0)."""
+        """LLM265 baseline: RTN INT8 quantization + RGB24 H.265 (qp=0)."""
         logger.info("[BASELINE] LLM265 encode start")
         t_start = time.perf_counter()
 

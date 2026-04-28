@@ -847,7 +847,6 @@ class LMCacheEngine:
                     t_fetch_start = time.perf_counter()
                     memory_objs = []
                     task_ids = {}  # task_id -> (layer_start, nlc)
-                    ipc_tensors = [slot_mapping_cuda]
 
                     for location, blocks in block_mapping.items():
                         backend = self.storage_manager.storage_backends.get(location)

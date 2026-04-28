@@ -16,9 +16,6 @@ from .data_types import DecodeTask, DecodeLLM265Task, DecodeResult, DecodeProfil
 from .ipc_utils import tensor_from_ipc
 
 
-import numpy as np
-
-
 def _process_llm265_task(
     task: 'DecodeLLM265Task',
     result_queue: mp.Queue,
@@ -33,6 +30,7 @@ def _process_llm265_task(
     profile.queue_wait_ms = (t_start - task.submit_time_ns / 1e9) * 1000
 
     temp_path = None
+    output_buffer = None
     try:
         # Open IPC handles
         t0 = time.perf_counter()
@@ -103,7 +101,7 @@ def _process_llm265_task(
                 kv_cache[:, page_indices, page_offsets, :, :] = \
                     layer_data[:, valid_mask, :, :].to(kv_cache.dtype)
 
-        del output_buffer, slot_mapping
+        del slot_mapping
         profile.total_ms = (time.perf_counter() - t_start) * 1000
         result_queue.put(
             DecodeResult(task_id=task.task_id, success=True, profile=profile)
@@ -122,6 +120,8 @@ def _process_llm265_task(
     finally:
         if temp_path and os.path.exists(temp_path):
             os.unlink(temp_path)
+        if output_buffer is not None:
+            del output_buffer
 
 
 def _decode_worker_main(
