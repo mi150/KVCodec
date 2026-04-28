@@ -9,6 +9,9 @@ from gi.repository import Gst, GObject
 import lmcache.v1.storage_backend.naive_serde.ghetto_nvds_rgb as ghetto_nvds_rgb
 import threading
 import os
+import zlib
+import struct as struct_mod
+import numpy as np
 # 注意：不要设置 CUDA_LAUNCH_BLOCKING=1，这会强制所有 CUDA 操作同步执行，
 # 严重影响多 GPU 并行解码性能
 # os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
@@ -88,20 +91,165 @@ class KVCodecDeserializer(Deserializer):
             ret[spec.start_layer : spec.end_layer] = spec.bins
         return ret.cuda()
 
+    def _deserialize_raw_fp16(self, serialized_bytes: bytes):
+        """Ablation mode: deserialize raw FP16 tensor from bytes.
+
+        Returns: (tensor, tensor_shape, num_layers_in_chunk)
+            tensor: torch.Tensor [2, num_layers_in_chunk, num_tokens, num_heads, head_size] fp16
+            tensor_shape: tuple (2, total_num_layers, num_tokens, num_heads, head_size)
+            num_layers_in_chunk: int
+        """
+        import struct
+        header_size = 4 + 4 + 5 * 4  # magic + num_layers_in_chunk + 5 shape ints
+        magic, num_layers_in_chunk = struct.unpack_from('Ii', serialized_bytes, 0)
+        assert magic == 0xAB1A0001
+        shape = struct.unpack_from('5i', serialized_bytes, 8)
+        # shape = (2, total_num_layers, num_tokens, num_heads, head_size)
+
+        raw_bytes = serialized_bytes[header_size:]
+        tensor = torch.frombuffer(bytearray(raw_bytes), dtype=torch.float16).reshape(
+            2, num_layers_in_chunk, shape[2], shape[3], shape[4]
+        )
+        return tensor, shape, num_layers_in_chunk
+
+    @staticmethod
+    def _is_raw_fp16_format(serialized_bytes: bytes) -> bool:
+        """Check if serialized data uses the raw FP16 ablation format."""
+        import struct
+        if len(serialized_bytes) < 4:
+            return False
+        magic = struct.unpack_from('I', serialized_bytes, 0)[0]
+        return magic == 0xAB1A0001
+
+    @staticmethod
+    def _is_shadowserve_format(serialized_bytes: bytes) -> bool:
+        """Check if serialized data uses the ShadowServe baseline format."""
+        if len(serialized_bytes) < 4:
+            return False
+        magic = struct_mod.unpack_from('I', serialized_bytes, 0)[0]
+        return magic == 0xAB2A0001
+
+    def _deserialize_shadowserve(self, serialized_bytes: bytes):
+        """Deserialize ShadowServe format: zlib decompress + dequantize to FP16 tensor.
+
+        Returns:
+            (tensor, tensor_shape, 1)
+            tensor: [2, 1, num_tokens, num_heads, head_size] fp16
+            tensor_shape: (2, num_layers, num_tokens, num_heads, head_size)
+            1: num_layers_in_chunk (always 1 for ShadowServe per-layer format)
+        """
+        if hasattr(serialized_bytes, 'raw_data'):
+            raw = serialized_bytes.raw_data
+            if hasattr(raw, 'numpy'):
+                serialized_bytes = raw.numpy().tobytes()
+            else:
+                serialized_bytes = bytes(raw)
+
+        header_fmt = 'I5iiiiI'
+        header_size = struct_mod.calcsize(header_fmt)
+        header = struct_mod.unpack_from(header_fmt, serialized_bytes, 0)
+
+        magic = header[0]
+        assert magic == 0xAB2A0001
+        tensor_shape = (header[1], header[2], header[3], header[4], header[5])
+        layer_idx = header[6]
+        max_key_size = header[7]
+        max_value_size = header[8]
+        compressed_size = header[9]
+
+        offset = header_size
+        max_key_bytes = serialized_bytes[offset:offset + max_key_size]
+        offset += max_key_size
+        max_value_bytes = serialized_bytes[offset:offset + max_value_size]
+        offset += max_value_size
+        compressed_data = serialized_bytes[offset:offset + compressed_size]
+
+        raw_data = zlib.decompress(compressed_data)
+
+        num_tokens = tensor_shape[2]
+        num_heads = tensor_shape[3]
+        head_size = tensor_shape[4]
+        hidden_size = num_heads * head_size
+        layer_bytes = num_tokens * hidden_size
+
+        key_uint8 = torch.frombuffer(bytearray(raw_data[:layer_bytes]), dtype=torch.uint8).reshape(num_tokens, hidden_size)
+        value_uint8 = torch.frombuffer(bytearray(raw_data[layer_bytes:]), dtype=torch.uint8).reshape(num_tokens, hidden_size)
+
+        max_key = torch.frombuffer(bytearray(max_key_bytes), dtype=torch.float32)
+        max_value = torch.frombuffer(bytearray(max_value_bytes), dtype=torch.float32)
+
+        bins_k = int(self.key_bins[layer_idx].item())
+        bins_v = int(self.value_bins[layer_idx].item())
+        C_k = bins_k // 2 - 1
+        C_v = bins_v // 2 - 1
+
+        key_fp = (key_uint8.float() - (bins_k // 2 - 1)) * (max_key.item() / C_k)
+        value_fp = (value_uint8.float() - (bins_v // 2 - 1)) * (max_value.item() / C_v)
+
+        key_fp = key_fp.to(torch.float16).reshape(num_tokens, num_heads, head_size)
+        value_fp = value_fp.to(torch.float16).reshape(num_tokens, num_heads, head_size)
+
+        result = torch.stack([key_fp.unsqueeze(0), value_fp.unsqueeze(0)], dim=0)
+
+        return result, tensor_shape, 1
+
+    @staticmethod
+    def _is_llm265_format(serialized_bytes: bytes) -> bool:
+        """Check if serialized data uses the LLM265 baseline format."""
+        if len(serialized_bytes) < 4:
+            return False
+        magic = struct_mod.unpack_from('I', serialized_bytes, 0)[0]
+        return magic == 0xAB3A0001
+
+    def _deserialize_llm265_metadata(self, serialized_bytes: bytes):
+        """Parse LLM265 binary header and extract video bytes + delta tensors."""
+        if hasattr(serialized_bytes, 'raw_data'):
+            raw = serialized_bytes.raw_data
+            if hasattr(raw, 'numpy'):
+                serialized_bytes = raw.numpy().tobytes()
+            else:
+                serialized_bytes = bytes(raw)
+
+        header_fmt = 'I5iiiiiI'
+        header_size = struct_mod.calcsize(header_fmt)
+        header = struct_mod.unpack_from(header_fmt, serialized_bytes, 0)
+
+        magic = header[0]
+        assert magic == 0xAB3A0001
+        tensor_shape = (header[1], header[2], header[3], header[4], header[5])
+        num_layers_in_chunk = header[6]
+        layer_start_idx = header[7]
+        delta_key_size = header[8]
+        delta_value_size = header[9]
+        video_size = header[10]
+
+        offset = header_size
+        delta_key_bytes = serialized_bytes[offset:offset + delta_key_size]
+        offset += delta_key_size
+        delta_value_bytes = serialized_bytes[offset:offset + delta_value_size]
+        offset += delta_value_size
+        video_bytes = serialized_bytes[offset:offset + video_size]
+
+        delta_key_arr = torch.frombuffer(bytearray(delta_key_bytes), dtype=torch.float32)
+        delta_value_arr = torch.frombuffer(bytearray(delta_value_bytes), dtype=torch.float32)
+
+        return (video_bytes, tensor_shape, num_layers_in_chunk, layer_start_idx,
+                delta_key_arr, delta_value_arr)
+
     def _deserialize_videos_with_metadata(self, serialized_bytes: bytes):
         """
         从序列化的 bytes 中提取视频列表、tensor shape、max tensors 和 reshape参数
-        
+
         支持两种模式：
         1. 完整数据（所有层）：num_videos = 总层数
         2. 单层数据（分层存储）：num_videos = 1
-        
-        返回: (videos_bytes: list, tensor_shape: tuple, max_key_tensor: torch.Tensor, 
+
+        返回: (videos_bytes: list, tensor_shape: tuple, max_key_tensor: torch.Tensor,
                max_value_tensor: torch.Tensor, reshape_params: dict)
         """
         import struct
         import numpy as np
-        
+
         # 确保 serialized_bytes 是 bytes-like 对象
         if hasattr(serialized_bytes, 'byte_array'):
             # BytesBufferMemoryObj 或 TensorMemoryObj
