@@ -199,6 +199,7 @@ struct DecodeContextDirect {
   cudaStream_t decode_stream;
 
   std::pair<at::Tensor, at::Tensor> reverse_one_frame(const at::Tensor& frame) {
+
     // 基于新的 reshape 编码函数的逆向操作（使用回传的参数）
     // 视频帧格式: (H, W, 3) = (target_group_dim, width, 3)
     
@@ -286,6 +287,32 @@ struct DecodeContextDirect {
     return {t, idxs_tensor};
   }
 };
+
+struct DecodeContextSimple {
+    at::Tensor output_buffer;  // [num_frames, H, W, 3] uint8 CUDA
+    int gpu_id;
+    int frame_count;
+    cudaStream_t decode_stream;
+};
+
+static GstPadProbeReturn on_frame_probed_simple(
+    GstPad* pad, GstPadProbeInfo* info, gpointer user_data) {
+    if (!(info->type & GST_PAD_PROBE_TYPE_BUFFER))
+        return GST_PAD_PROBE_OK;
+
+    auto* ctx = reinterpret_cast<DecodeContextSimple*>(user_data);
+    GstBuffer* buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    if (!buf) return GST_PAD_PROBE_OK;
+
+    at::cuda::CUDAStreamGuard stream_guard(
+        at::cuda::getStreamFromExternal(ctx->decode_stream, ctx->gpu_id));
+
+    at::Tensor frame = buffer_to_image_tensor(buf, ctx->gpu_id);
+    ctx->output_buffer[ctx->frame_count].copy_(frame);
+    ctx->frame_count += 1;
+
+    return GST_PAD_PROBE_OK;
+}
 
 static at::Tensor buffer_to_image_tensor(GstBuffer* buf, int gpu_id) {
   // 确保当前 CUDA 设备与解码/输出使用的 gpu_id 一致
@@ -640,6 +667,68 @@ void decode_video_to_tensors_cpp(const std::string& video_file,
   g_main_context_unref(context);
 }
 
+void decode_video_to_tensor_simple_cpp(
+    const std::string& video_file,
+    at::Tensor output_buffer,
+    int gpu_id) {
+
+    TORCH_CHECK(output_buffer.is_cuda(), "output_buffer must be CUDA tensor");
+    TORCH_CHECK(output_buffer.dim() == 4, "output_buffer must be 4D [N,H,W,3]");
+
+    ensure_gst_init();
+
+    cudaStream_t decode_stream;
+    cudaStreamCreateWithFlags(&decode_stream, cudaStreamNonBlocking);
+
+    DecodeContextSimple ctx{
+        .output_buffer = output_buffer,
+        .gpu_id = gpu_id,
+        .frame_count = 0,
+        .decode_stream = decode_stream
+    };
+
+    std::string pipeline_desc = build_gst_decode_pipeline_desc(video_file, gpu_id);
+
+    GError* err = nullptr;
+    GstElement* pipeline = gst_parse_launch(pipeline_desc.c_str(), &err);
+    if (!pipeline) {
+        std::string msg = err ? std::string(err->message) : std::string("failed to create pipeline");
+        if (err) g_error_free(err);
+        throw std::runtime_error(msg);
+    }
+
+    GstElement* fakesink = gst_bin_get_by_name(GST_BIN(pipeline), "fakesink");
+    if (!fakesink) {
+        gst_object_unref(pipeline);
+        throw std::runtime_error("failed to get fakesink");
+    }
+    GstPad* sink_pad = gst_element_get_static_pad(fakesink, "sink");
+    gst_pad_add_probe(sink_pad, GST_PAD_PROBE_TYPE_BUFFER, on_frame_probed_simple, &ctx, nullptr);
+    gst_object_unref(sink_pad);
+    gst_object_unref(fakesink);
+
+    GMainContext* context = g_main_context_new();
+    g_main_context_push_thread_default(context);
+
+    GMainLoop* loop = g_main_loop_new(context, FALSE);
+    GstBus* bus = gst_element_get_bus(pipeline);
+    gst_bus_add_signal_watch(bus);
+    g_signal_connect(bus, "message::eos", G_CALLBACK(on_eos), loop);
+    g_signal_connect(bus, "message::error", G_CALLBACK(on_error), loop);
+
+    gst_element_set_state(pipeline, GST_STATE_PLAYING);
+    g_main_loop_run(loop);
+
+    gst_element_set_state(pipeline, GST_STATE_NULL);
+    cudaStreamSynchronize(decode_stream);
+    cudaStreamDestroy(decode_stream);
+    g_main_loop_unref(loop);
+    gst_object_unref(bus);
+    gst_object_unref(pipeline);
+
+    g_main_context_pop_thread_default(context);
+    g_main_context_unref(context);
+}
 // 新增：直接传输到paged memory的解码函数
 void decode_video_to_paged_memory_cpp(
     const std::string& video_file,

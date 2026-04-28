@@ -32,6 +32,10 @@ void decode_video_to_paged_memory_cpp(
 
 std::string build_gst_decode_pipeline_desc(const std::string& video_file, int gpu_id);
 std::pair<double, int64_t> run_gst_decode_profile(const std::string& video_file, int gpu_id);
+void decode_video_to_tensor_simple_cpp(
+    const std::string& video_file,
+    at::Tensor output_buffer,
+    int gpu_id);
 
 PYBIND11_MODULE(c_ops, m) {
   m.def("multi_layer_kv_transfer", &multi_layer_kv_transfer);
@@ -71,5 +75,8 @@ PYBIND11_MODULE(c_ops, m) {
         py::arg("video_file"), py::arg("gpu_id") = 0);
   m.def("run_gst_decode_profile", &run_gst_decode_profile,
         py::arg("video_file"), py::arg("gpu_id") = 0,
+        py::call_guard<py::gil_scoped_release>());
+  m.def("decode_video_to_tensor_simple_cpp", &decode_video_to_tensor_simple_cpp,
+        py::arg("video_file"), py::arg("output_buffer"), py::arg("gpu_id"),
         py::call_guard<py::gil_scoped_release>());
 }
