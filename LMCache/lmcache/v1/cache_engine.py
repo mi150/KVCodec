@@ -14,6 +14,7 @@ from typing import (
 import asyncio
 import gc
 import multiprocessing
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -204,7 +205,7 @@ class LMCacheEngine:
     @property
     def decode_dispatcher(self) -> DecodeDispatcher:
         if self._decode_dispatcher is None:
-            gpu_id = torch.cuda.current_device()
+            gpu_id = self.gpu_connector.kvcaches[0].device.index
             self._decode_dispatcher = DecodeDispatcher(
                 num_workers=self.kvcodec_num_workers,
                 gpu_id=gpu_id,
@@ -706,6 +707,225 @@ class LMCacheEngine:
                 kv_caches = self.gpu_connector.kvcaches
                 page_buffer_size = self.gpu_connector.page_buffer_size
 
+                # Ablation: raw FP16 path (no video decode)
+                if os.environ.get("ABLATION_NO_COMPRESSION", "0") == "1":
+                    t_fetch_start = time.perf_counter()
+                    memory_objs = []
+
+                    for location, blocks in block_mapping.items():
+                        backend = self.storage_manager.storage_backends.get(location)
+                        for key, start, end in blocks:
+                            for video_idx in range(num_videos):
+                                memory_obj = backend.batched_get_serialized_layer(key, video_idx)
+                                if memory_obj is None:
+                                    continue
+
+                                serialized_data = memory_obj.raw_data
+                                chunk_tensor, tensor_shape, num_layers_in_chunk = \
+                                    deserializer._deserialize_raw_fp16(serialized_data)
+
+                                start_layer = video_idx * layers_per_video
+                                end_layer = min(start_layer + layers_per_video, self.num_layers)
+
+                                # chunk_tensor: [2, num_layers_in_chunk, num_tokens, num_heads, head_size]
+                                chunk_gpu = chunk_tensor.to(f'cuda:{gpu_id}')
+                                num_tokens = chunk_tensor.shape[2]
+
+                                # Write each layer directly to kv_caches using slot_mapping
+                                # kv_caches[layer]: [2, num_pages, page_size, num_heads, head_size]
+                                for local_i, layer_id in enumerate(range(start_layer, end_layer)):
+                                    kv_cache = kv_caches[layer_id]
+                                    # chunk_gpu[:, local_i]: [2, num_tokens, num_heads, head_size]
+                                    layer_data = chunk_gpu[:, local_i, :, :, :]
+                                    # Use slot_mapping to scatter tokens into paged memory
+                                    valid_slots = slot_mapping_cuda[:num_tokens]
+                                    valid_mask = valid_slots >= 0
+                                    valid_slots_filtered = valid_slots[valid_mask]
+                                    if valid_slots_filtered.numel() == 0:
+                                        continue
+                                    page_size = kv_cache.shape[2]
+                                    page_indices = valid_slots_filtered // page_size
+                                    page_offsets = valid_slots_filtered % page_size
+                                    # kv_cache shape: [2, num_pages, page_size, num_heads, head_size]
+                                    kv_cache[:, page_indices, page_offsets, :, :] = \
+                                        layer_data[:, valid_mask, :, :].to(kv_cache.dtype)
+
+                                    if deserialize_signal is not None and req_id is not None:
+                                        deserialize_signal.set_layer_ready(req_id, layer_id)
+
+                                memory_objs.append(memory_obj)
+                                del chunk_gpu, chunk_tensor
+
+                    t_fetch_end = time.perf_counter()
+                    logger.info(f"[ABLATION] Raw FP16 load completed, cost {(t_fetch_end - t_fetch_start) * 1000:.2f} ms")
+
+                    finish_callback(req_id)
+
+                    for memory_obj in memory_objs:
+                        memory_obj.ref_count_down()
+
+                    if self.remove_after_retrieve and not self._is_passive():
+                        for location, blocks in block_mapping.items():
+                            keys = [key for key, _, _ in blocks]
+                            for key in keys:
+                                self.storage_manager.remove(key)
+
+                    onload_time = time.perf_counter() - t
+                    retrieved_tokens = torch.sum(ret_mask)
+                    self.stats_monitor.on_retrieve_finished(monitor_req_id, retrieved_tokens)
+                    logger.info(
+                        "[ABLATION] Retrieved %d out of %d required tokens. cost %.4f ms;",
+                        retrieved_tokens, num_required_tokens, onload_time * 1000,
+                    )
+                    return
+
+                # ShadowServe baseline: zlib decompress + CPU dequantize + paged memory write
+                if os.environ.get("BASELINE_SHADOWSERVE", "0") == "1":
+                    t_fetch_start = time.perf_counter()
+                    memory_objs = []
+                    target_device = kv_caches[0].device
+
+                    for location, blocks in block_mapping.items():
+                        backend = self.storage_manager.storage_backends.get(location)
+                        for key, start, end in blocks:
+                            for video_idx in range(self.num_layers):
+                                memory_obj = backend.batched_get_serialized_layer(key, video_idx)
+                                if memory_obj is None:
+                                    continue
+
+                                serialized_data = memory_obj.raw_data
+                                chunk_tensor, tensor_shape, _ = \
+                                    deserializer._deserialize_shadowserve(serialized_data)
+
+                                layer_id = video_idx
+                                chunk_gpu = chunk_tensor.to(target_device)
+                                num_tokens = chunk_tensor.shape[2]
+
+                                kv_cache = kv_caches[layer_id]
+                                layer_data = chunk_gpu[:, 0, :, :, :]
+                                valid_slots = slot_mapping_cuda[:num_tokens].to(target_device)
+                                valid_mask = valid_slots >= 0
+                                valid_slots_filtered = valid_slots[valid_mask]
+                                if valid_slots_filtered.numel() > 0:
+                                    page_size = kv_cache.shape[2]
+                                    page_indices = valid_slots_filtered // page_size
+                                    page_offsets = valid_slots_filtered % page_size
+                                    kv_cache[:, page_indices, page_offsets, :, :] = \
+                                        layer_data[:, valid_mask, :, :].to(kv_cache.dtype)
+
+                                if deserialize_signal is not None and req_id is not None:
+                                    deserialize_signal.set_layer_ready(req_id, layer_id)
+
+                                memory_objs.append(memory_obj)
+                                del chunk_gpu, chunk_tensor
+
+                    t_fetch_end = time.perf_counter()
+                    logger.info(f"[BASELINE] ShadowServe load completed, "
+                               f"cost {(t_fetch_end - t_fetch_start) * 1000:.2f} ms")
+
+                    finish_callback(req_id)
+                    for memory_obj in memory_objs:
+                        memory_obj.ref_count_down()
+
+                    if self.remove_after_retrieve and not self._is_passive():
+                        for location, blocks in block_mapping.items():
+                            keys = [key for key, _, _ in blocks]
+                            for key in keys:
+                                self.storage_manager.remove(key)
+
+                    onload_time = time.perf_counter() - t
+                    retrieved_tokens = torch.sum(ret_mask)
+                    self.stats_monitor.on_retrieve_finished(monitor_req_id, retrieved_tokens)
+                    logger.info(
+                        "[BASELINE] ShadowServe retrieved %d out of %d tokens. cost %.4f ms;",
+                        retrieved_tokens, num_required_tokens, onload_time * 1000,
+                    )
+                    return
+
+                # LLM265 baseline: NVDEC decode + RTN dequantize + paged memory write (via dispatcher)
+                if os.environ.get("BASELINE_LLM265", "0") == "1":
+                    t_fetch_start = time.perf_counter()
+                    memory_objs = []
+                    task_ids = {}  # task_id -> (layer_start, nlc)
+                    ipc_tensors = [slot_mapping_cuda]
+
+                    for location, blocks in block_mapping.items():
+                        backend = self.storage_manager.storage_backends.get(location)
+                        for key, start, end in blocks:
+                            for video_idx in range(num_videos):
+                                memory_obj = backend.batched_get_serialized_layer(key, video_idx)
+                                if memory_obj is None:
+                                    continue
+
+                                serialized_data = memory_obj.raw_data
+                                (vid_bytes, tensor_shape, nlc, layer_start,
+                                 delta_keys, delta_values) = \
+                                    deserializer._deserialize_llm265_metadata(serialized_data)
+
+                                _, _nl, num_tokens, num_heads, head_size = tensor_shape
+
+                                task_id = self.decode_dispatcher.submit_llm265_task(
+                                    video_bytes=vid_bytes,
+                                    kv_caches=kv_caches,
+                                    slot_mapping=slot_mapping_cuda,
+                                    num_layers_in_chunk=nlc,
+                                    layer_start_idx=layer_start,
+                                    total_num_layers=self.num_layers,
+                                    num_tokens=num_tokens,
+                                    num_heads=num_heads,
+                                    head_size=head_size,
+                                    page_buffer_size=page_buffer_size,
+                                    delta_keys=delta_keys,
+                                    delta_values=delta_values,
+                                )
+                                task_ids[task_id] = (layer_start, nlc)
+                                memory_objs.append(memory_obj)
+
+                    t_fetch_end = time.perf_counter()
+                    logger.info(f"[BASELINE] LLM265 fetch+submit completed, "
+                               f"cost {(t_fetch_end - t_fetch_start) * 1000:.2f} ms, "
+                               f"{len(task_ids)} tasks submitted")
+
+                    if task_ids:
+                        results = self.decode_dispatcher.collect_results(
+                            count=len(task_ids), timeout=120.0
+                        )
+                        for result in results:
+                            if result.success:
+                                info = task_ids.get(result.task_id)
+                                if info is not None:
+                                    layer_start, nlc = info
+                                    for i in range(nlc):
+                                        layer_id = layer_start + i
+                                        if deserialize_signal is not None and req_id is not None:
+                                            deserialize_signal.set_layer_ready(req_id, layer_id)
+                                logger.info(f"[BASELINE] LLM265 task {result.task_id}: "
+                                           f"queue={result.profile.queue_wait_ms:.1f}ms "
+                                           f"pipeline={result.profile.pipeline_ms:.1f}ms "
+                                           f"total={result.profile.total_ms:.1f}ms")
+                            else:
+                                logger.error(f"LLM265 decode task {result.task_id} failed: {result.error_msg}")
+
+                    finish_callback(req_id)
+                    for memory_obj in memory_objs:
+                        memory_obj.ref_count_down()
+
+                    if self.remove_after_retrieve and not self._is_passive():
+                        for location, blocks in block_mapping.items():
+                            keys = [key for key, _, _ in blocks]
+                            for key in keys:
+                                self.storage_manager.remove(key)
+
+                    onload_time = time.perf_counter() - t
+                    retrieved_tokens = torch.sum(ret_mask)
+                    self.stats_monitor.on_retrieve_finished(monitor_req_id, retrieved_tokens)
+                    logger.info(
+                        "[BASELINE] LLM265 retrieved %d out of %d tokens. cost %.4f ms;",
+                        retrieved_tokens, num_required_tokens, onload_time * 1000,
+                    )
+                    return
+
+                # Normal path: video decode via multiprocess dispatcher
                 task_ids = {}  # task_id -> video_idx
                 memory_objs = []
                 ipc_tensors = [slot_mapping_cuda]
@@ -828,14 +1048,18 @@ class LMCacheEngine:
                 set_request_id(None)
                 logger.info(f"[PIPELINE] Cleaned up pipeline signal and request_id for request {req_id}")
         
-        # Step 4: Start background thread
-        worker_thread = threading.Thread(
-            target=_layerwise_load_worker,
-            args=(finish_callback,),
-            name=f"lmcache_kvcodec_loader_{req_id}",
-            daemon=True,
-        )
-        worker_thread.start()
+        # Step 4: Start background thread or run synchronously (ablation)
+        if os.environ.get("ABLATION_SYNC_RETRIEVE", "0") == "1":
+            logger.info(f"[ABLATION] Running retrieve_kvcodec synchronously for request {req_id}")
+            _layerwise_load_worker(finish_callback)
+        else:
+            worker_thread = threading.Thread(
+                target=_layerwise_load_worker,
+                args=(finish_callback,),
+                name=f"lmcache_kvcodec_loader_{req_id}",
+                daemon=True,
+            )
+            worker_thread.start()
         
         
         return ret_mask
