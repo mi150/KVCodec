@@ -12,8 +12,116 @@ from typing import Optional
 
 import torch
 
-from .data_types import DecodeTask, DecodeResult, DecodeProfile
+from .data_types import DecodeTask, DecodeLLM265Task, DecodeResult, DecodeProfile
 from .ipc_utils import tensor_from_ipc
+
+
+import numpy as np
+
+
+def _process_llm265_task(
+    task: 'DecodeLLM265Task',
+    result_queue: mp.Queue,
+    gpu_id: int,
+    kv_cache_tensors_cache,
+):
+    """Process a single LLM265 NVDEC decode task."""
+    import lmcache.c_ops as c_ops
+
+    profile = DecodeProfile()
+    t_start = time.perf_counter()
+    profile.queue_wait_ms = (t_start - task.submit_time_ns / 1e9) * 1000
+
+    temp_path = None
+    try:
+        # Open IPC handles
+        t0 = time.perf_counter()
+        if kv_cache_tensors_cache is None:
+            kv_cache_tensors_cache_local = [
+                tensor_from_ipc(h, gpu_id)
+                for h in task.kv_cache_ipc_handles
+            ]
+        else:
+            kv_cache_tensors_cache_local = kv_cache_tensors_cache
+
+        slot_mapping = tensor_from_ipc(task.slot_mapping_ipc_handle, gpu_id)
+        profile.ipc_open_ms = (time.perf_counter() - t0) * 1000
+
+        # Write temp mp4
+        tmp_fd, temp_path = tempfile.mkstemp(suffix=".mp4")
+        os.write(tmp_fd, task.video_bytes)
+        os.close(tmp_fd)
+
+        # Preallocate output buffer
+        height = 2 * task.num_tokens
+        width = task.num_heads * task.head_size
+        output_buffer = torch.zeros(
+            [task.num_layers_in_chunk, height, width, 3],
+            dtype=torch.uint8, device=f'cuda:{gpu_id}')
+
+        # NVDEC decode
+        t0 = time.perf_counter()
+        c_ops.decode_video_to_tensor_simple_cpp(temp_path, output_buffer, gpu_id)
+        torch.cuda.synchronize(gpu_id)
+        profile.pipeline_ms = (time.perf_counter() - t0) * 1000
+
+        # Extract R channel
+        frames_gray = output_buffer[:, :, :, 0]  # [nlc, 2*num_tokens, hidden_size]
+
+        # Deserialize delta tensors
+        delta_keys = torch.frombuffer(bytearray(task.delta_keys), dtype=torch.float32).to(f'cuda:{gpu_id}')
+        delta_values = torch.frombuffer(bytearray(task.delta_values), dtype=torch.float32).to(f'cuda:{gpu_id}')
+
+        # Per-layer dequantize + paged write
+        for i in range(task.num_layers_in_chunk):
+            layer_id = task.layer_start_idx + i
+            if layer_id >= task.total_num_layers:
+                break
+
+            key_uint8 = frames_gray[i, :task.num_tokens, :]
+            val_uint8 = frames_gray[i, task.num_tokens:, :]
+
+            dk = delta_keys[i]
+            dv = delta_values[i]
+
+            key_fp = ((key_uint8.float() - 127.0) * dk).to(torch.float16)
+            val_fp = ((val_uint8.float() - 127.0) * dv).to(torch.float16)
+
+            key_fp = key_fp.reshape(task.num_tokens, task.num_heads, task.head_size)
+            val_fp = val_fp.reshape(task.num_tokens, task.num_heads, task.head_size)
+
+            layer_data = torch.stack([key_fp, val_fp], dim=0)  # [2, num_tokens, num_heads, head_size]
+
+            kv_cache = kv_cache_tensors_cache_local[layer_id]
+            valid_slots = slot_mapping[:task.num_tokens]
+            valid_mask = valid_slots >= 0
+            valid_slots_filtered = valid_slots[valid_mask]
+            if valid_slots_filtered.numel() > 0:
+                page_size = kv_cache.shape[2]
+                page_indices = valid_slots_filtered // page_size
+                page_offsets = valid_slots_filtered % page_size
+                kv_cache[:, page_indices, page_offsets, :, :] = \
+                    layer_data[:, valid_mask, :, :].to(kv_cache.dtype)
+
+        del output_buffer, slot_mapping
+        profile.total_ms = (time.perf_counter() - t_start) * 1000
+        result_queue.put(
+            DecodeResult(task_id=task.task_id, success=True, profile=profile)
+        )
+
+    except Exception as e:
+        profile.total_ms = (time.perf_counter() - t_start) * 1000
+        result_queue.put(
+            DecodeResult(
+                task_id=task.task_id,
+                success=False,
+                error_msg=str(e),
+                profile=profile,
+            )
+        )
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 
 def _decode_worker_main(
@@ -40,9 +148,18 @@ def _decode_worker_main(
     kv_cache_pointers_cache = None  # int64 GPU tensor of child-local data_ptr()
 
     while True:
-        task: Optional[DecodeTask] = task_queue.get()
+        task = task_queue.get()
         if task is None:  # sentinel: shutdown
             break
+
+        if isinstance(task, DecodeLLM265Task):
+            _process_llm265_task(task, result_queue, gpu_id, kv_cache_tensors_cache)
+            if kv_cache_tensors_cache is None:
+                kv_cache_tensors_cache = [
+                    tensor_from_ipc(h, gpu_id)
+                    for h in task.kv_cache_ipc_handles
+                ]
+            continue
 
         profile = DecodeProfile()
         t_start = time.perf_counter()
