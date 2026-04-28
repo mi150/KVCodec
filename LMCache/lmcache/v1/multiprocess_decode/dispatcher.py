@@ -12,7 +12,7 @@ from typing import Optional, List, Union
 
 import torch
 
-from .data_types import DecodeTask, DecodeResult
+from .data_types import DecodeTask, DecodeLLM265Task, DecodeResult
 from .ipc_utils import get_ipc_handle
 from .worker import _decode_worker_main
 
@@ -112,6 +112,45 @@ class DecodeDispatcher:
             max_value_ipc_handle=get_ipc_handle(max_value_tensor) if max_value_tensor is not None else None,
             max_value_size=max_value_tensor.numel() if max_value_tensor is not None else 0,
             reshape_params=reshape_params_list,
+        )
+        self.task_queue.put(task)
+        return task_id
+
+    def submit_llm265_task(
+        self,
+        video_bytes: bytes,
+        kv_caches: List[torch.Tensor],
+        slot_mapping: torch.Tensor,
+        num_layers_in_chunk: int,
+        layer_start_idx: int,
+        total_num_layers: int,
+        num_tokens: int,
+        num_heads: int,
+        head_size: int,
+        page_buffer_size: int,
+        delta_keys: torch.Tensor,
+        delta_values: torch.Tensor,
+    ) -> str:
+        """Submit an LLM265 decode task."""
+        task_id = uuid.uuid4().hex[:12]
+        kv_ipc_handles = self._get_kv_cache_ipc_handles(kv_caches)
+
+        task = DecodeLLM265Task(
+            task_id=task_id,
+            video_bytes=video_bytes,
+            kv_cache_ipc_handles=kv_ipc_handles,
+            slot_mapping_ipc_handle=get_ipc_handle(slot_mapping),
+            slot_mapping_size=slot_mapping.numel(),
+            gpu_id=self.gpu_id,
+            num_layers_in_chunk=num_layers_in_chunk,
+            layer_start_idx=layer_start_idx,
+            total_num_layers=total_num_layers,
+            num_tokens=num_tokens,
+            num_heads=num_heads,
+            head_size=head_size,
+            page_buffer_size=page_buffer_size,
+            delta_keys=delta_keys.cpu().numpy().tobytes(),
+            delta_values=delta_values.cpu().numpy().tobytes(),
         )
         self.task_queue.put(task)
         return task_id
