@@ -26,6 +26,26 @@ class DecodeTask:
 
 
 @dataclass
+class DecodeLLM265Task:
+    task_id: str
+    video_bytes: bytes
+    kv_cache_ipc_handles: List[Any]  # List[IpcHandle], one per KV cache layer
+    slot_mapping_ipc_handle: Any  # IpcHandle
+    slot_mapping_size: int
+    gpu_id: int
+    num_layers_in_chunk: int
+    layer_start_idx: int
+    total_num_layers: int
+    num_tokens: int
+    num_heads: int
+    head_size: int
+    page_buffer_size: int
+    delta_keys: bytes    # float32 tensor serialized as bytes
+    delta_values: bytes  # float32 tensor serialized as bytes
+    submit_time_ns: int = field(default_factory=time.perf_counter_ns)
+
+
+@dataclass
 class DecodeProfile:
     queue_wait_ms: float = 0.0
     ipc_open_ms: float = 0.0
