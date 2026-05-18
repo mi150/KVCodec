@@ -452,14 +452,14 @@ class LlamaModel(nn.Module):
         aux_hidden_states = []
         
         # Liang: 检查当前batch是否需要等待layer deserialize
-        need_wait = should_wait_for_deserialize()
+        # need_wait = should_wait_for_deserialize()
         
         for idx, layer in enumerate(
                 islice(self.layers, self.start_layer, self.end_layer)):
             # Liang: 等待特定layer deserialize
             # Signal and request_id are accessed via global state in forward_context module
-            layer_idx = self.start_layer + idx
-            _wait_for_layer_deserialization(layer_idx, need_wait)
+            # layer_idx = self.start_layer + idx
+            # _wait_for_layer_deserialization(layer_idx, need_wait)
             
             if idx in self.aux_hidden_state_layers:
                 aux_hidden_states.append(hidden_states + residual)

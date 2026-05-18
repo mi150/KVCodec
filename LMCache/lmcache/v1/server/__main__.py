@@ -58,20 +58,20 @@ class LMCacheServer:
                         t1 = time.perf_counter()
                         
                         # 解析数据包，提取层信息
-                        # 格式：[层数(4字节)] + [每层大小(4字节)*N] + [所有层数据]
+                        # 格式：[层数(8字节)] + [每层大小(8字节)*N] + [所有层数据]
                         import struct
-                        
+
                         # 读取层数
-                        num_layers = struct.unpack('i', s[0:4])[0]
-                        offset = 4
-                        
+                        num_layers = struct.unpack('q', s[0:8])[0]
+                        offset = 8
+
                         if num_layers > 0:
                             # 有多层数据，读取每层大小
                             layer_sizes = []
                             for i in range(num_layers):
-                                size = struct.unpack('i', s[offset:offset+4])[0]
+                                size = struct.unpack('q', s[offset:offset+8])[0]
                                 layer_sizes.append(size)
-                                offset += 4
+                                offset += 8
                             
                             # 分割数据成多层（确保每层是 bytearray）
                             layer_data_list = []
@@ -84,7 +84,7 @@ class LMCacheServer:
                             self.data_store.put(meta, layer_data_list)
                         else:
                             # 单个chunk（向后兼容）
-                            single_data = bytearray(s[4:])  # 跳过层数标记，确保是 bytearray
+                            single_data = bytearray(s[8:])  # 跳过层数标记(8字节)，确保是 bytearray
                             logger.info(f"Received single chunk, size: {len(single_data)}")
                             self.data_store.put(meta, single_data)
                         

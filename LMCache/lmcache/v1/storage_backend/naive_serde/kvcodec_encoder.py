@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import uuid
 import time
-import zlib
+import lz4.frame
 from concurrent.futures import ThreadPoolExecutor, as_completed
 # First Party
 from lmcache.config import LMCacheEngineMetadata
@@ -772,11 +772,7 @@ class KVCodecSerializer(Serializer):
         value_bytes = value_uint8.numpy().tobytes()
         raw = key_bytes + value_bytes
 
-        level = int(os.environ.get("SHADOWSERVE_ZLIB_LEVEL", "1"))
-        if level == -1:
-            compressed = zlib.compress(raw)
-        else:
-            compressed = zlib.compress(raw, level)
+        compressed = lz4.frame.compress(raw)
 
         max_key_bytes = max_key.cpu().numpy().tobytes()
         max_value_bytes = max_value.cpu().numpy().tobytes()
@@ -803,25 +799,24 @@ class KVCodecSerializer(Serializer):
         quantized_uint8 = (quantized + 127).to(torch.uint8)
         return quantized_uint8, torch.tensor(delta, dtype=torch.float32)
 
-    def _compress_h265_rgb(self, frames: torch.Tensor, output_path: str):
-        """Encode uint8 frames to H.265 RGB24 with qp=0 for NVDEC compatibility."""
+    def _compress_h265_gray(self, frames: torch.Tensor, output_path: str):
+        """Encode uint8 frames to monochrome H.265 (Y-only, no RGB conversion)."""
         num_frames, height, width = frames.shape
-        rgb_frames = torch.zeros(num_frames, height, width, 3, dtype=torch.uint8)
-        rgb_frames[:, :, :, 0] = frames  # R channel = grayscale data
-        frames_np = rgb_frames.cpu().numpy()
+        frames_np = frames.cpu().numpy().astype(np.uint8)
         all_bytes = b''.join([f.tobytes() for f in frames_np])
 
         process = subprocess.Popen(
             [
                 'ffmpeg', '-y',
                 '-f', 'rawvideo', '-vcodec', 'rawvideo',
-                '-pix_fmt', 'rgb24',
+                '-pix_fmt', 'gray',
                 '-s', f'{width}x{height}',
                 '-r', '32',
                 '-i', 'pipe:0',
                 '-an',
+                '-pix_fmt', 'gray',
                 '-c:v', 'libx265',
-                '-x265-params', 'qp=0:no-sao=1:no-deblock=1:wpp=1',
+                '-x265-params', 'qp=1:keyint=1:bframes=0',
                 output_path,
             ],
             stdin=subprocess.PIPE,
@@ -830,7 +825,7 @@ class KVCodecSerializer(Serializer):
         )
         stdout_data, stderr_data = process.communicate(input=all_bytes)
         if process.returncode != 0:
-            raise RuntimeError(f"FFmpeg H.265 RGB encode failed: {stderr_data.decode('utf-8', errors='ignore')}")
+            raise RuntimeError(f"FFmpeg H.265 gray encode failed: {stderr_data.decode('utf-8', errors='ignore')}")
 
         with open(output_path, 'rb') as f:
             return f.read()
@@ -874,26 +869,52 @@ class KVCodecSerializer(Serializer):
         tensor_5d_shape = (2, num_layers, num_tokens, self.num_heads, self.head_size)
 
         quantized_frames = []
-        delta_keys = []
-        delta_values = []
+        max_keys = []
+        max_values = []
+
+        BINS = 256
+        C = BINS // 2 - 1  # 127
 
         for layer_idx in range(num_layers):
-            key_uint8, delta_k = self._quantize_rtn_int8(tensor[0, layer_idx, :, :].float())
-            val_uint8, delta_v = self._quantize_rtn_int8(tensor[1, layer_idx, :, :].float())
+            key_int8, max_k = self._torch_quant_source(tensor[0, layer_idx, :, :].float(), BINS)
+            val_int8, max_v = self._torch_quant_source(tensor[1, layer_idx, :, :].float(), BINS)
+            key_uint8 = (key_int8 + C).to(torch.uint8)
+            val_uint8 = (val_int8 + C).to(torch.uint8)
             frame = torch.cat([key_uint8, val_uint8], dim=0)
             quantized_frames.append(frame)
-            delta_keys.append(delta_k)
-            delta_values.append(delta_v)
+            max_keys.append(max_k)
+            max_values.append(max_v)
+
+        MAX_DIM = 1024
+        frame_height = 2 * num_tokens
+        needs_tiling = frame_height > MAX_DIM or hidden_size > MAX_DIM
+        if needs_tiling:
+            pixels_per_frame = MAX_DIM * MAX_DIM
+            total_pixels = frame_height * hidden_size
+            frames_per_layer = (total_pixels + pixels_per_frame - 1) // pixels_per_frame
+            padded_total = frames_per_layer * pixels_per_frame
+            tiled_frames = []
+            for f in quantized_frames:
+                flat = f.reshape(-1)
+                if flat.shape[0] < padded_total:
+                    flat = torch.cat([flat, torch.zeros(padded_total - flat.shape[0], dtype=flat.dtype)])
+                tiles = flat.reshape(frames_per_layer, MAX_DIM, MAX_DIM)
+                tiled_frames.append(tiles)
+            quantized_frames = tiled_frames
+            logger.info(f"[BASELINE] LLM265 tiling: ({frame_height},{hidden_size}) -> "
+                        f"{frames_per_layer} x ({MAX_DIM},{MAX_DIM})")
+        else:
+            quantized_frames = [f.unsqueeze(0) for f in quantized_frames]
+            frames_per_layer = 1
 
         layers_per_chunk = 3
         num_chunks = (num_layers + layers_per_chunk - 1) // layers_per_chunk
         temp_dir = tempfile.gettempdir()
 
-        layer_objs = []
-        for chunk_idx in range(num_chunks):
+        def _encode_llm265_chunk(chunk_idx):
             st = chunk_idx * layers_per_chunk
             ed = min(st + layers_per_chunk, num_layers)
-            chunk_frames = torch.stack(quantized_frames[st:ed], dim=0)
+            chunk_frames = torch.cat(quantized_frames[st:ed], dim=0)
 
             output_path = os.path.join(temp_dir, f"llm265_{uuid.uuid4().hex}.mp4")
             try:
@@ -902,16 +923,26 @@ class KVCodecSerializer(Serializer):
                 if os.path.exists(output_path):
                     os.remove(output_path)
 
-            serialized = self._serialize_llm265_with_metadata(
+            return chunk_idx, self._serialize_llm265_with_metadata(
                 video_bytes, tensor_5d_shape,
                 ed - st, st,
-                delta_keys[st:ed], delta_values[st:ed],
+                max_keys[st:ed], max_values[st:ed],
             )
-            layer_objs.append(BytesBufferMemoryObj(serialized))
+
+        max_workers = min(num_chunks, 3)
+        layer_objs = [None] * num_chunks
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {
+                executor.submit(_encode_llm265_chunk, i): i
+                for i in range(num_chunks)
+            }
+            for future in as_completed(futures):
+                idx, serialized = future.result()
+                layer_objs[idx] = BytesBufferMemoryObj(serialized)
 
         t_end = time.perf_counter()
         logger.info(f"[BASELINE] LLM265 encode done: {num_chunks} chunks, "
-                    f"{(t_end - t_start)*1000:.2f} ms")
+                    f"workers={max_workers}, {(t_end - t_start)*1000:.2f} ms")
 
         del tensor, quantized_frames
         return layer_objs

@@ -82,7 +82,7 @@ class RemoteMetadata:
         assert len(self.shape) == 4, "Shape dimension should be 4"
 
         struct.pack_into(
-            "iiiiiii",
+            "=qiiiiii",
             buffer,
             0,
             self.length,
@@ -100,7 +100,7 @@ class RemoteMetadata:
         assert len(self.shape) == 4, "Shape dimension should be 4"
 
         packed_bytes = struct.pack(
-            "iiiiiii",
+            "=qiiiiii",
             self.length,
             int(self.fmt.value),
             DTYPE_TO_INT[self.dtype],
@@ -114,7 +114,7 @@ class RemoteMetadata:
     @staticmethod
     def deserialize(s: bytes) -> "RemoteMetadata":
         length, fmt, dtype, shape0, shape1, shape2, shape3 = struct.unpack_from(
-            "iiiiiii", s
+            "=qiiiiii", s
         )
         return RemoteMetadata(
             length,
@@ -157,7 +157,7 @@ class ClientMetaMessage:
         layer_idx_val = self.layer_idx if self.layer_idx is not None else -1
 
         packed_bytes = struct.pack(
-            f"iiiiiiiiii{MAX_KEY_LENGTH}s",
+            f"=iqiiiiiiii{MAX_KEY_LENGTH}s",
             self.command.value,
             self.length,
             int(self.fmt.value),
@@ -175,7 +175,7 @@ class ClientMetaMessage:
     @staticmethod
     def deserialize(s: bytes) -> "ClientMetaMessage":
         command, length, fmt, dtype, location, shape0, shape1, shape2, shape3, layer_idx_val, key = (
-            struct.unpack(f"iiiiiiiiii{MAX_KEY_LENGTH}s", s)
+            struct.unpack(f"=iqiiiiiiii{MAX_KEY_LENGTH}s", s)
         )
         # Convert -1 back to None
         layer_idx = layer_idx_val if layer_idx_val >= 0 else None
@@ -192,8 +192,8 @@ class ClientMetaMessage:
 
     @staticmethod
     def packlength() -> int:
-        # NOTE: 10 is the number of integers (added layer_idx)
-        return 4 * 10 + MAX_KEY_LENGTH
+        # 1 int(command) + 1 int64(length) + 8 ints + key
+        return struct.calcsize(f"=iqiiiiiiii{MAX_KEY_LENGTH}s")
 
 
 @dataclass
@@ -212,7 +212,7 @@ class ServerMetaMessage:
     def serialize(self) -> bytes:
         assert len(self.shape) == 4, "Shape dimension should be 4"
         packed_bytes = struct.pack(
-            "iiiiiiiii",
+            "=iqiiiiiii",
             self.code.value,
             self.length,
             int(self.fmt.value),
@@ -227,12 +227,12 @@ class ServerMetaMessage:
 
     @staticmethod
     def packlength() -> int:
-        return 4 * 9
+        return struct.calcsize("=iqiiiiiii")
 
     @staticmethod
     def deserialize(s: bytes) -> "ServerMetaMessage":
         code, length, fmt, dtype, shape0, shape1, shape2, shape3, location = (
-            struct.unpack("iiiiiiiii", s)
+            struct.unpack("=iqiiiiiii", s)
         )
         return ServerMetaMessage(
             ServerReturnCode(code),

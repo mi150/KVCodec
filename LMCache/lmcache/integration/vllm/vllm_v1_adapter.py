@@ -1325,13 +1325,13 @@ class LMCacheConnectorV1Impl:
         if num_external_hit_tokens == request.num_tokens:
             need_to_allocate -= 1
 
-        logger.info(
-            "Reqid: %s, Total tokens %d, LMCache hit tokens: %d, need to load: %d",
-            request.request_id,
-            request.num_tokens,
-            num_external_hit_tokens,
-            need_to_allocate,
-        )
+        # logger.info(
+        #     "Reqid: %s, Total tokens %d, LMCache hit tokens: %d, need to load: %d",
+        #     request.request_id,
+        #     request.num_tokens,
+        #     num_external_hit_tokens,
+        #     need_to_allocate,
+        # )
 
         self.load_specs[request.request_id] = LoadSpec(
             vllm_cached_tokens=num_computed_tokens,

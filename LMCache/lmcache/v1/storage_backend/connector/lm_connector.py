@@ -152,7 +152,9 @@ class LMCServerConnector(RemoteConnector):
                 if num_bytes == 0:
                     return None
                 received += num_bytes
-            logger.info(f"Received all data time is: {received} bytes, {time.time() - start_time:.2f} seconds")
+            duration = time.time() - start_time
+            bandwidth = received / duration / (1024 * 1024)  # MB/s
+            logger.info(f"Received all data: {received} bytes in {duration:.6f} seconds (Bandwidth: {bandwidth:.2f} MB/s)")
             # 使用 BytesBufferMemoryObj 包装，保留原始的 shape/dtype/fmt 信息
             return BytesBufferMemoryObj(
                 bytes(buffer),
@@ -229,16 +231,16 @@ class LMCServerConnector(RemoteConnector):
             # 处理 memory_obj 为 list 的情况
             if isinstance(memory_obj, list):
                 # 构建带层信息的数据包
-                # 格式：[层数(4字节)] + [每层大小(4字节)*N] + [所有层数据]
+                # 格式：[层数(8字节)] + [每层大小(8字节)*N] + [所有层数据]
                 import struct
-                
+
                 num_layers = len(memory_obj)
                 layer_sizes = [len(layer.byte_array) for layer in memory_obj]
-                
+
                 # 构建头部：层数 + 每层大小
-                header = struct.pack('i', num_layers)  # 4字节：层数
+                header = struct.pack('q', num_layers)  # 8字节：层数
                 for size in layer_sizes:
-                    header += struct.pack('i', size)  # 每层4字节：该层大小
+                    header += struct.pack('q', size)  # 每层8字节：该层大小
                 
                 # 连接所有层的数据
                 layer_data = b''.join([layer.byte_array for layer in memory_obj])
@@ -255,7 +257,7 @@ class LMCServerConnector(RemoteConnector):
                 # 兼容单个 memory_obj 的情况
                 # 使用层数=0表示非分层数据
                 import struct
-                header = struct.pack('i', 0)  # 层数为0表示单个chunk
+                header = struct.pack('q', 0)  # 层数为0表示单个chunk
                 kv_bytes = header + memory_obj.byte_array
                 
                 kv_shape = memory_obj.get_shape()

@@ -9,7 +9,7 @@ from gi.repository import Gst, GObject
 import lmcache.v1.storage_backend.naive_serde.ghetto_nvds_rgb as ghetto_nvds_rgb
 import threading
 import os
-import zlib
+import lz4.frame
 import struct as struct_mod
 import numpy as np
 # 注意：不要设置 CUDA_LAUNCH_BLOCKING=1，这会强制所有 CUDA 操作同步执行，
@@ -138,6 +138,9 @@ class KVCodecDeserializer(Deserializer):
             tensor_shape: (2, num_layers, num_tokens, num_heads, head_size)
             1: num_layers_in_chunk (always 1 for ShadowServe per-layer format)
         """
+        import time as _time
+        t0 = _time.perf_counter()
+
         if hasattr(serialized_bytes, 'raw_data'):
             raw = serialized_bytes.raw_data
             if hasattr(raw, 'numpy'):
@@ -164,7 +167,9 @@ class KVCodecDeserializer(Deserializer):
         offset += max_value_size
         compressed_data = serialized_bytes[offset:offset + compressed_size]
 
-        raw_data = zlib.decompress(compressed_data)
+        t1 = _time.perf_counter()
+        raw_data = lz4.frame.decompress(compressed_data)
+        t2 = _time.perf_counter()
 
         num_tokens = tensor_shape[2]
         num_heads = tensor_shape[3]
@@ -183,6 +188,7 @@ class KVCodecDeserializer(Deserializer):
         C_k = bins_k // 2 - 1
         C_v = bins_v // 2 - 1
 
+        t3 = _time.perf_counter()
         key_fp = (key_uint8.float() - (bins_k // 2 - 1)) * (max_key.item() / C_k)
         value_fp = (value_uint8.float() - (bins_v // 2 - 1)) * (max_value.item() / C_v)
 
@@ -190,6 +196,15 @@ class KVCodecDeserializer(Deserializer):
         value_fp = value_fp.to(torch.float16).reshape(num_tokens, num_heads, head_size)
 
         result = torch.stack([key_fp.unsqueeze(0), value_fp.unsqueeze(0)], dim=0)
+        t4 = _time.perf_counter()
+
+        logger.info(
+            "[ShadowServe] layer %d deserialize: compressed %d B, raw %d B, "
+            "header %.2f ms, zlib %.2f ms, dequant %.2f ms, total %.2f ms",
+            layer_idx, compressed_size, len(raw_data),
+            (t1 - t0) * 1000, (t2 - t1) * 1000,
+            (t4 - t3) * 1000, (t4 - t0) * 1000,
+        )
 
         return result, tensor_shape, 1
 

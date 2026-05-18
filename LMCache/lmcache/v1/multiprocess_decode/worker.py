@@ -45,17 +45,33 @@ def _process_llm265_task(
         slot_mapping = tensor_from_ipc(task.slot_mapping_ipc_handle, gpu_id)
         profile.ipc_open_ms = (time.perf_counter() - t0) * 1000
 
-        # Write temp mp4
+        # Write temp MP4
         tmp_fd, temp_path = tempfile.mkstemp(suffix=".mp4")
         os.write(tmp_fd, task.video_bytes)
         os.close(tmp_fd)
 
-        # Preallocate output buffer
-        height = 2 * task.num_tokens
+        # Compute tiling parameters (must match encoder logic)
+        MAX_DIM = 1024
+        frame_height = 2 * task.num_tokens
         width = task.num_heads * task.head_size
-        output_buffer = torch.zeros(
-            [task.num_layers_in_chunk, height, width, 3],
-            dtype=torch.uint8, device=f'cuda:{gpu_id}')
+        needs_tiling = frame_height > MAX_DIM or width > MAX_DIM
+        if needs_tiling:
+            pixels_per_frame = MAX_DIM * MAX_DIM
+            total_pixels = frame_height * width
+            frames_per_layer = (total_pixels + pixels_per_frame - 1) // pixels_per_frame
+        else:
+            frames_per_layer = 1
+
+        # Preallocate output buffer for tiled frames
+        num_video_frames = task.num_layers_in_chunk * frames_per_layer
+        if needs_tiling:
+            output_buffer = torch.zeros(
+                [num_video_frames, MAX_DIM, MAX_DIM, 3],
+                dtype=torch.uint8, device=f'cuda:{gpu_id}')
+        else:
+            output_buffer = torch.zeros(
+                [num_video_frames, frame_height, width, 3],
+                dtype=torch.uint8, device=f'cuda:{gpu_id}')
 
         # NVDEC decode
         t0 = time.perf_counter()
@@ -63,12 +79,25 @@ def _process_llm265_task(
         torch.cuda.synchronize(gpu_id)
         profile.pipeline_ms = (time.perf_counter() - t0) * 1000
 
-        # Extract R channel
-        frames_gray = output_buffer[:, :, :, 0]  # [nlc, 2*num_tokens, hidden_size]
+        # Extract R channel and un-tile
+        frames_gray_raw = output_buffer[:, :, :, 0]
+        if needs_tiling:
+            # Each layer has frames_per_layer tiles of MAX_DIM x MAX_DIM
+            # Flatten tiles back to 1D per layer, then reshape to (frame_height, width)
+            frames_gray = frames_gray_raw.reshape(
+                task.num_layers_in_chunk, frames_per_layer * MAX_DIM * MAX_DIM
+            )[:, :frame_height * width].reshape(
+                task.num_layers_in_chunk, frame_height, width
+            )
+        else:
+            frames_gray = frames_gray_raw.reshape(
+                task.num_layers_in_chunk, frame_height, width
+            )
 
-        # Deserialize delta tensors
-        delta_keys = torch.frombuffer(bytearray(task.delta_keys), dtype=torch.float32).to(f'cuda:{gpu_id}')
-        delta_values = torch.frombuffer(bytearray(task.delta_values), dtype=torch.float32).to(f'cuda:{gpu_id}')
+        # Deserialize max tensors (KVCodec-style quantization with bins=256)
+        max_keys = torch.frombuffer(bytearray(task.delta_keys), dtype=torch.float32).to(f'cuda:{gpu_id}')
+        max_values = torch.frombuffer(bytearray(task.delta_values), dtype=torch.float32).to(f'cuda:{gpu_id}')
+        C = 127.0  # bins // 2 - 1, where bins = 256
 
         # Per-layer dequantize + paged write
         for i in range(task.num_layers_in_chunk):
@@ -79,11 +108,11 @@ def _process_llm265_task(
             key_uint8 = frames_gray[i, :task.num_tokens, :]
             val_uint8 = frames_gray[i, task.num_tokens:, :]
 
-            dk = delta_keys[i]
-            dv = delta_values[i]
+            mk = max_keys[i]
+            mv = max_values[i]
 
-            key_fp = ((key_uint8.float() - 127.0) * dk).to(torch.float16)
-            val_fp = ((val_uint8.float() - 127.0) * dv).to(torch.float16)
+            key_fp = ((key_uint8.float() - C) * (mk / C)).to(torch.float16)
+            val_fp = ((val_uint8.float() - C) * (mv / C)).to(torch.float16)
 
             key_fp = key_fp.reshape(task.num_tokens, task.num_heads, task.head_size)
             val_fp = val_fp.reshape(task.num_tokens, task.num_heads, task.head_size)

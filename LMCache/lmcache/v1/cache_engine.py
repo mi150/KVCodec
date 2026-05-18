@@ -779,12 +779,15 @@ class LMCacheEngine:
                     )
                     return
 
-                # ShadowServe baseline: zlib decompress + CPU dequantize + paged memory write
+                # ShadowServe baseline: lz4 decompress + CPU dequantize + paged memory write
                 if os.environ.get("BASELINE_SHADOWSERVE", "0") == "1":
+                    from concurrent.futures import ThreadPoolExecutor, as_completed
                     t_fetch_start = time.perf_counter()
                     memory_objs = []
                     target_device = kv_caches[0].device
 
+                    # Phase 1: collect all serialized data
+                    layer_tasks = []  # (layer_id, serialized_data, memory_obj)
                     for location, blocks in block_mapping.items():
                         backend = self.storage_manager.storage_backends.get(location)
                         for key, start, end in blocks:
@@ -792,32 +795,65 @@ class LMCacheEngine:
                                 memory_obj = backend.batched_get_serialized_layer(key, video_idx)
                                 if memory_obj is None:
                                     continue
+                                layer_tasks.append((video_idx, memory_obj.raw_data, memory_obj))
 
-                                serialized_data = memory_obj.raw_data
-                                chunk_tensor, tensor_shape, _ = \
-                                    deserializer._deserialize_shadowserve(serialized_data)
+                    # Phase 2: parallel deserialize (lz4 + dequant release GIL)
+                    t_deser_start = time.perf_counter()
+                    max_workers = min(len(layer_tasks), 16)
+                    deserialized = [None] * len(layer_tasks)
 
-                                layer_id = video_idx
-                                chunk_gpu = chunk_tensor.to(target_device)
-                                num_tokens = chunk_tensor.shape[2]
+                    def _deser_one(idx, serialized_data):
+                        result = deserializer._deserialize_shadowserve(serialized_data)
+                        return idx, result
 
-                                kv_cache = kv_caches[layer_id]
-                                layer_data = chunk_gpu[:, 0, :, :, :]
-                                valid_slots = slot_mapping_cuda[:num_tokens].to(target_device)
-                                valid_mask = valid_slots >= 0
-                                valid_slots_filtered = valid_slots[valid_mask]
-                                if valid_slots_filtered.numel() > 0:
-                                    page_size = kv_cache.shape[2]
-                                    page_indices = valid_slots_filtered // page_size
-                                    page_offsets = valid_slots_filtered % page_size
-                                    kv_cache[:, page_indices, page_offsets, :, :] = \
-                                        layer_data[:, valid_mask, :, :].to(kv_cache.dtype)
+                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                        futures = [
+                            executor.submit(_deser_one, i, task[1])
+                            for i, task in enumerate(layer_tasks)
+                        ]
+                        for future in as_completed(futures):
+                            idx, result = future.result()
+                            deserialized[idx] = result
 
-                                if deserialize_signal is not None and req_id is not None:
-                                    deserialize_signal.set_layer_ready(req_id, layer_id)
+                    t_deser_end = time.perf_counter()
+                    deser_ms = (t_deser_end - t_deser_start) * 1000
 
-                                memory_objs.append(memory_obj)
-                                del chunk_gpu, chunk_tensor
+                    # Phase 3: sequential GPU transfer + paged write
+                    t_write_start = time.perf_counter()
+                    for i, (layer_id, _, memory_obj) in enumerate(layer_tasks):
+                        chunk_tensor, tensor_shape, _ = deserialized[i]
+                        chunk_gpu = chunk_tensor.to(target_device)
+                        num_tokens = chunk_tensor.shape[2]
+
+                        kv_cache = kv_caches[layer_id]
+                        layer_data = chunk_gpu[:, 0, :, :, :]
+                        valid_slots = slot_mapping_cuda[:num_tokens].to(target_device)
+                        valid_mask = valid_slots >= 0
+                        valid_slots_filtered = valid_slots[valid_mask]
+                        if valid_slots_filtered.numel() > 0:
+                            page_size = kv_cache.shape[2]
+                            page_indices = valid_slots_filtered // page_size
+                            page_offsets = valid_slots_filtered % page_size
+                            kv_cache[:, page_indices, page_offsets, :, :] = \
+                                layer_data[:, valid_mask, :, :].to(kv_cache.dtype)
+
+                        if deserialize_signal is not None and req_id is not None:
+                            deserialize_signal.set_layer_ready(req_id, layer_id)
+
+                        memory_objs.append(memory_obj)
+                        del chunk_gpu, chunk_tensor
+
+                    torch.cuda.synchronize(target_device)
+                    t_write_end = time.perf_counter()
+                    write_ms = (t_write_end - t_write_start) * 1000
+
+                    logger.info(
+                        "[BASELINE] ShadowServe decode: %d layers, "
+                        "parallel deserialize %.2f ms (%d threads), "
+                        "GPU transfer+write %.2f ms, total %.2f ms",
+                        len(layer_tasks), deser_ms, max_workers,
+                        write_ms, (t_write_end - t_fetch_start) * 1000,
+                    )
 
                     t_fetch_end = time.perf_counter()
                     logger.info(f"[BASELINE] ShadowServe load completed, "
