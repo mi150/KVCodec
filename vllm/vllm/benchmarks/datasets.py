@@ -570,24 +570,24 @@ class RandomDataset(BenchmarkDataset):
         # prompt = tokenizer.decode(re_encoded_sequence)
         # total_input_len = len(re_encoded_sequence)
         # return prompt, total_input_len
-        # jsonl_path = "/data/miliang/vllm-10.2/hotpotwikiqa_mixup_256k.jsonl" #124行
-        # line_number = (input_len + 1) // 10000  # 例如: 9999->1, 19999->2, 29999->3 
-        # with open(jsonl_path, 'r', encoding='utf-8') as f:
-        #     for i in range(line_number):
-        #         line = f.readline()
-        #         if not line: # 如果文件行数不够，循环回第一行
-        #             f.seek(0)
-        #             line = f.readline()
-        #     data = json.loads(line)
-        jsonl_path = "/data/miliang/vllm-10.2/LMCache/examples/cachegen/trace/hotpotwikiqa_mixup_256k.jsonl"
-        lines = []
+        jsonl_path = "/workspace/data/hotpotwikiqa_mixup_256k.jsonl" #124行
+        line_number = (input_len + 1) // 10000  # 例如: 9999->1, 19999->2, 29999->3 
         with open(jsonl_path, 'r', encoding='utf-8') as f:
-            for _ in range(2):
+            for i in range(line_number):
                 line = f.readline()
-                if not line:
-                    break
-                lines.append(line.strip())
-        data = lines
+                if not line: # 如果文件行数不够，循环回第一行
+                    f.seek(0)
+                    line = f.readline()
+            data = json.loads(line)
+        # jsonl_path = "/data/miliang/vllm-10.2/LMCache/examples/cachegen/trace/hotpotwikiqa_mixup_256k.jsonl"
+        # lines = []
+        # with open(jsonl_path, 'r', encoding='utf-8') as f:
+        #     for _ in range(2):
+        #         line = f.readline()
+        #         if not line:
+        #             break
+        #         lines.append(line.strip())
+        # data = lines
         # Add input_len as prefix to the prompt
         # 将 input_len 向下取整到最近的万位，例如20010->20000
         prompt = f"{data}"
