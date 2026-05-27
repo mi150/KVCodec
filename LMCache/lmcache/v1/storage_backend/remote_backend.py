@@ -139,6 +139,16 @@ class RemoteBackend(StorageBackendInterface):
             logger.warning("Connection is None in contains, returning False")
             return False
 
+        if self.config.remote_serde == "kvcodec" and hasattr(key, "layer_id"):
+            key = CacheEngineKey(
+                key.fmt,
+                key.model_name,
+                key.world_size,
+                key.worker_id,
+                key.chunk_hash,
+                key.request_configs,
+            )
+
         # For MLA worker id as 0 mode, use worker_id 0
         if self._mla_worker_id_as0_mode:
             key = CacheEngineKey(

@@ -96,11 +96,60 @@ class KVCodecSerializer(Serializer):
         assert memory_obj.tensor is not None
         # tensor = memory_obj.tensor.cuda()
         tensor = memory_obj.tensor.cpu()  # Jinghan: 移到 CPU 而不是 CUDA
+        return self._serialize_tensor(tensor, layer_start_idx=0, split_videos=True)
 
+    def serialize_layer_group(
+        self,
+        memory_objs: list[MemoryObj],
+        layer_start_idx: int,
+    ) -> BytesBufferMemoryObj:
+        """
+        Serialize 1-3 layer-wise KV_T2D MemoryObjs into one kvcodec video group.
+        """
+        if not memory_objs:
+            raise ValueError("memory_objs must not be empty")
+        tensors = []
+        for memory_obj in memory_objs:
+            assert memory_obj.tensor is not None
+            layer_tensor = memory_obj.tensor.cpu()
+            if layer_tensor.ndim != 3:
+                raise ValueError(
+                    "KVCodec layer group expects a 3-D single-layer tensor, "
+                    f"got shape {tuple(layer_tensor.shape)}"
+                )
+            if layer_tensor.shape[0] == 2:
+                tensors.append(layer_tensor)
+            elif layer_tensor.shape[1] == 2:
+                tensors.append(layer_tensor.permute(1, 0, 2).contiguous())
+            else:
+                raise ValueError(
+                    "KVCodec layer group expects KV layout [2, tokens, hidden] "
+                    f"or [tokens, 2, hidden], got shape {tuple(layer_tensor.shape)}"
+                )
+        tensor = torch.stack(tensors, dim=1)
+        serialized_objs = self._serialize_tensor(
+            tensor,
+            layer_start_idx=layer_start_idx,
+            split_videos=False,
+        )
+        assert len(serialized_objs) == 1, (
+            "layer group serialization should produce exactly one video object"
+        )
+        return serialized_objs[0]
+
+    def _serialize_tensor(
+        self,
+        tensor: torch.Tensor,
+        layer_start_idx: int = 0,
+        split_videos: bool = True,
+    ) -> list[BytesBufferMemoryObj]:
         # tensor is [2, num_layers, num_tokens, hidden_size]
         
         # 在编码之前先进行量化
-        logger.info(f"Starting quantization: tensor.shape = {tensor.shape}")
+        logger.info(
+            f"Starting quantization: tensor.shape = {tensor.shape}, "
+            f"layer_start_idx={layer_start_idx}"
+        )
         
         # 分离 key 和 value tensors
         # tensor[0] 是 key tensors: [num_layers, num_tokens, hidden_size]
@@ -110,17 +159,21 @@ class KVCodecSerializer(Serializer):
         
         # 执行量化
         tq1 = time.perf_counter()
-        combined_max_key, combined_max_value = self.quantize(key_tensors, value_tensors)
+        (
+            combined_max_key,
+            combined_max_value,
+            quantized_key_list,
+            quantized_value_list,
+        ) = self.quantize(
+            key_tensors,
+            value_tensors,
+            layer_start_idx=layer_start_idx,
+        )
         tq2 = time.perf_counter()
         logger.info(f"Quantize takes {(tq2 - tq1) * 1000:.6f} msec")
         
         # 重新组合量化后的 int8 tensors（而不是 max tensors）
-        # self.quantized_key/value 是字典，key 是 layer index，value 是量化后的 int8 tensor
-        num_layers = len(self.quantized_key)
-        
-        # 将量化后的 tensors 堆叠成原始格式
-        quantized_key_list = [self.quantized_key[layer] for layer in range(num_layers)]
-        quantized_value_list = [self.quantized_value[layer] for layer in range(num_layers)]
+        num_layers = len(quantized_key_list)
         
         stacked_key = torch.stack(quantized_key_list, dim=0)  # [num_layers, num_tokens, hidden_size]
         stacked_value = torch.stack(quantized_value_list, dim=0)  # [num_layers, num_tokens, hidden_size]
@@ -163,18 +216,19 @@ class KVCodecSerializer(Serializer):
         logger.info(f"DEBUG ENCODER: max_key.shape = {combined_max_key.shape}, "
                    f"max_value.shape = {combined_max_value.shape}")
         
-        # 分层序列化：为每个layer创建单独的BytesBufferMemoryObj
+        # 分组序列化：每个视频包含最多3层，需要携带对应层数的max tensors。
         num_chunks = len(videos_bytes)
         layer_objs = []
         
-        for layer_idx in range(num_chunks):
-            # 为每一层创建单独的max tensors（只包含该层的max值）
-            layer_max_key = combined_max_key[layer_idx:layer_idx+1]  # 保持维度
-            layer_max_value = combined_max_value[layer_idx:layer_idx+1]
+        for video_idx in range(num_chunks):
+            group_start = video_idx * 3
+            group_end = min(group_start + 3, num_layers)
+            layer_max_key = combined_max_key[group_start:group_end]
+            layer_max_value = combined_max_value[group_start:group_end]
             
             # 序列化单个layer的数据
             serialized_bytes = self._serialize_videos_with_metadata(
-                    [videos_bytes[layer_idx]],  # 单个video
+                    [videos_bytes[video_idx]],  # 单个video group
                 tensor.shape, 
                     layer_max_key, 
                     layer_max_value,
@@ -184,7 +238,7 @@ class KVCodecSerializer(Serializer):
             layer_obj = BytesBufferMemoryObj(serialized_bytes)
             layer_objs.append(layer_obj)
         
-        logger.info(f"DEBUG ENCODER: Created {len(layer_objs)} layer-wise BytesBufferMemoryObjs")
+        logger.info(f"DEBUG ENCODER: Created {len(layer_objs)} video BytesBufferMemoryObjs")
         
         # Liang: 清空中间 tensor，释放内存
         del tensor, key_tensors, value_tensors, quantized_tensor, quantized_tensor_uint8
@@ -193,6 +247,10 @@ class KVCodecSerializer(Serializer):
         del stacked_key, stacked_value
         # torch.cuda.empty_cache()  # Jinghan: 不需要清空 CUDA 缓存
         
+        if not split_videos and len(layer_objs) != 1:
+            raise ValueError(
+                f"Expected one serialized video for layer group, got {len(layer_objs)}"
+            )
         return layer_objs
     
     def _serialize_videos_with_metadata(
@@ -321,67 +379,6 @@ class KVCodecSerializer(Serializer):
     
         # 使用 communicate 方法一次性传输数据，并捕获错误信息
         process = subprocess.Popen(
-            # [
-            #     'ffmpeg',
-            #     '-y',
-            #     '-f', 'rawvideo',
-            #     '-vcodec', 'rawvideo',
-            #     '-pix_fmt', 'rgb24',
-            #     '-s', f'{width}x{height}',  # 原始分辨率
-            #     '-r', str(fps),
-            #     '-i', 'pipe:0',
-            #     '-an',
-                
-            #     # --- 关键修改 1: 像素格式 ---
-            #     # 必须使用 yuv444p 或 gbrp 来承载无损 RGB 数据
-            #     # 否则 rgb24 -> yuv420p 的转换本身就是有损的！
-            #     '-pix_fmt', 'yuv444p', 
-                
-            #     '-c:v', 'libsvtav1',
-            #     '-preset', '13',               # SVT-AV1最快预设；如需更小体积可调低
-            #     '-crf', '0',                   # 配合 lossless=1 保持无损
-            #     '-svtav1-params',
-            #     (
-            #         'lossless=1:'              # 保持无损
-            #         f'lp={ffmpeg_threads or 0}:' # 明确分配 logical processors 数量
-            #     ),
-            #     output_video_path
-            # ],
-            # [
-            #     'ffmpeg',
-            #     '-y',
-            #     '-f', 'rawvideo',
-            #     '-vcodec', 'rawvideo',
-            #     '-pix_fmt', 'rgb24',
-            #     '-s', f'{width}x{height}',  
-            #     '-r', str(fps),
-            #     '-i', 'pipe:0',
-            #     '-an',
-                
-            #     # --- 维持无损所需像素格式 ---
-            #     '-pix_fmt', 'yuv444p', 
-                
-            #     # --- 更换为 x264 编码器 ---
-            #     '-c:v', 'libx264',
-                
-            #     # --- x264 提速与无损核心参数 ---
-            #     '-preset', 'ultrafast',        # 极速预设，放弃复杂运动估计，速度拉满
-            #     '-tune', 'zerolatency',        # 强制关闭 B 帧，优化流水线降低延迟（建议开启，对大核 CPU 很关键）
-            #     '-qp', '0',                    # 【核心】x264 中的绝对无损指令（替代 lossless=1）
-                
-            #     # --- 榨干 56 核 CPU 的并发调度参数 ---
-            #     '-threads', str(ffmpeg_threads or 64),  # 强制分配大量线程用于编码计算
-                
-            #     # x264 的专项参数（通过 -x264-params 传递）
-            #     '-x264-params',
-            #     (
-            #         'sliced-threads=1:'        # 开启基于切片（Slice）的极速多线程，延迟比默认的帧级多线程更低
-            #         'scenecut=0:'              # 禁用场景切换检测（因为张量数据没有"场景"概念，省算力）
-            #         'deblock=0,0'              # 关闭去块滤波，因为无损编码不需要它，能省一点算力
-            #     ),
-                
-            #     output_video_path
-            # ],
             [
                 'ffmpeg',
                 '-y',
@@ -705,7 +702,7 @@ class KVCodecSerializer(Serializer):
         
         return tensor, reshape_params
 
-    def quantize(self, key_tensor, value_tensor):
+    def quantize(self, key_tensor, value_tensor, layer_start_idx: int = 0):
         """
         Quantize the key and value tensors using QuantizationSpec configuration
         
@@ -714,7 +711,8 @@ class KVCodecSerializer(Serializer):
             value_tensor: List or tensor of value tensors for each layer
         
         Returns:
-            Tuple of (combined_tensor_key, combined_tensor_value)
+            Tuple of (combined_max_key, combined_max_value,
+            quantized_key, quantized_value)
         """
         num_layers = len(key_tensor)
         quantized_key = [None] * num_layers
@@ -734,8 +732,9 @@ class KVCodecSerializer(Serializer):
         )
 
         def quantize_one(layer):
-            key_bins = int(self.key_bins[layer].item())
-            value_bins = int(self.value_bins[layer].item())
+            global_layer = layer_start_idx + layer
+            key_bins = int(self.key_bins[global_layer].item())
+            value_bins = int(self.value_bins[global_layer].item())
             q_key, max_key = self._torch_quant_source(key_tensor[layer].float(), key_bins)
             q_value, max_value = self._torch_quant_source(
                 value_tensor[layer].float(), value_bins
@@ -776,7 +775,12 @@ class KVCodecSerializer(Serializer):
             layer: max_tensors_value[layer] for layer in range(num_layers)
         }
         
-        return combined_tensor_key, combined_tensor_value
+        return (
+            combined_tensor_key,
+            combined_tensor_value,
+            quantized_key,
+            quantized_value,
+        )
     
     def _torch_quant_source(self, qA, bins):
         """

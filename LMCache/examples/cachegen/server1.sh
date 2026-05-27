@@ -8,6 +8,7 @@ export TRANSFORMERS_OFFLINE=1
 MODEL_DIR=/workspace/models/hf-cache/hub/models--meta-llama--Llama-3.3/snapshots/6f6073b423013f6a7d4d9f39144961bfbfbc386b
 export KV_CODEC_QUANT_WORKERS=32
 export KV_CODEC_ENCODE_WORKERS=4
+export KV_CODEC_LAYERWISE_WORKERS=3
 export KV_CODEC_FFMPEG_THREADS=16
 vllm serve "$MODEL_DIR" \
     --port 8071 \

@@ -180,6 +180,9 @@ class LMCacheEngine:
             "kvcodec_num_workers", 5
         ) if config.extra_config else 5
         self._decode_dispatcher: Optional[DecodeDispatcher] = None
+        self.kvcodec_layerwise_workers = self._get_kvcodec_layerwise_workers()
+        self._kvcodec_layerwise_executor: Optional[ThreadPoolExecutor] = None
+        self._kvcodec_layerwise_executor_lock = threading.Lock()
 
         # Liang: 初始化serializer/deserializer缓存（仅在初始化时执行一次）
         # 优先使用RemoteBackend中已经创建好的serializer/deserializer，避免重复初始化
@@ -230,6 +233,105 @@ class LMCacheEngine:
             self._deserializer_cache[method] = deserializer
             logger.info(f"Created and cached deserializer for method: {method}")
         return self._deserializer_cache[method]
+
+    def _get_kvcodec_layerwise_workers(self) -> int:
+        env_value = os.environ.get("KV_CODEC_LAYERWISE_WORKERS")
+        raw_value = env_value
+        if raw_value is None and self.config.extra_config:
+            raw_value = self.config.extra_config.get("kvcodec_layerwise_workers", 1)
+        if raw_value is None:
+            return 1
+        try:
+            workers = int(raw_value)
+        except (TypeError, ValueError):
+            logger.warning(
+                "Invalid kvcodec layerwise worker count %r, using 1", raw_value
+            )
+            return 1
+        if workers <= 0:
+            logger.warning(
+                "Invalid kvcodec layerwise worker count %r, using 1", raw_value
+            )
+            return 1
+        return workers
+
+    def _get_kvcodec_layerwise_executor(self) -> ThreadPoolExecutor:
+        with self._kvcodec_layerwise_executor_lock:
+            if self._kvcodec_layerwise_executor is None:
+                self._kvcodec_layerwise_executor = ThreadPoolExecutor(
+                    max_workers=self.kvcodec_layerwise_workers,
+                    thread_name_prefix="lmcache-kvcodec-layerwise",
+                )
+                logger.info(
+                    "Initialized kvcodec layerwise encode executor with %d workers",
+                    self.kvcodec_layerwise_workers,
+                )
+            return self._kvcodec_layerwise_executor
+
+    def _serialize_kvcodec_layer_group(
+        self,
+        serializer,
+        memory_objs: list[MemoryObj],
+        layer_start_idx: int,
+    ) -> MemoryObj:
+        try:
+            return serializer.serialize_layer_group(memory_objs, layer_start_idx)
+        finally:
+            for memory_obj in memory_objs:
+                memory_obj.ref_count_down()
+
+    def _submit_kvcodec_layer_group(
+        self,
+        serializer,
+        memory_objs: list[MemoryObj],
+        layer_start_idx: int,
+    ):
+        retained_objs = []
+        try:
+            for memory_obj in memory_objs:
+                memory_obj.ref_count_up()
+                retained_objs.append(memory_obj)
+            return self._get_kvcodec_layerwise_executor().submit(
+                self._serialize_kvcodec_layer_group,
+                serializer,
+                retained_objs,
+                layer_start_idx,
+            )
+        except Exception:
+            for memory_obj in retained_objs:
+                memory_obj.ref_count_down()
+            raise
+
+    def _put_kvcodec_encoded_groups(
+        self,
+        base_keys: list[CacheEngineKey],
+        encoded_groups: list[list[MemoryObj]],
+    ) -> None:
+        remote_backend = self.storage_manager.storage_backends.get("RemoteBackend")
+        if remote_backend is None or remote_backend.connection is None:
+            raise RuntimeError(
+                "kvcodec layerwise overlap requires an active RemoteBackend"
+            )
+        if getattr(remote_backend, "_mla_worker_id_as0_mode", False):
+            logger.info("Skipping kvcodec layerwise put in MLA worker-id-as-0 mode")
+            return
+        connection = remote_backend.connection
+        if hasattr(connection, "getWrappedConnector"):
+            connection = connection.getWrappedConnector()
+
+        put_futures = []
+        for key, groups in zip(base_keys, encoded_groups, strict=False):
+            if any(group is None for group in groups):
+                raise RuntimeError(f"Missing kvcodec encoded group for key {key}")
+            put_futures.append(
+                asyncio.run_coroutine_threadsafe(
+                    connection.put(key, groups),
+                    remote_backend.loop,
+                )
+            )
+
+        for future in put_futures:
+            future.result(remote_backend.blocking_timeout_secs)
 
     def post_init(self, **kwargs) -> None:
         if "async_lookup_server" in kwargs:
@@ -406,9 +508,14 @@ class LMCacheEngine:
         starts = []
         ends = []
         keys = []
+        base_keys = []
         memory_objs = []
         tot_token_num = 0
         kv_dtype = self.metadata.kv_dtype
+        use_kvcodec_layerwise_overlap = (
+            self.config.remote_serde == "kvcodec"
+            and "RemoteBackend" in self.storage_manager.storage_backends
+        )
         request_configs = kwargs.get("request_configs")
         if request_configs is not None and len(request_configs) != 0:
             assert isinstance(request_configs, dict)
@@ -418,9 +525,21 @@ class LMCacheEngine:
         ):
             assert isinstance(key, CacheEngineKey)
 
-            keys_multi_layer = key.split_layers(self.num_layers)
-            # Only check the first layer
-            if self.storage_manager.contains(keys_multi_layer[0]):
+            chunk_key = CacheEngineKey(
+                key.fmt,
+                key.model_name,
+                key.world_size,
+                key.worker_id,
+                key.chunk_hash,
+                key.request_configs,
+            )
+            keys_multi_layer = chunk_key.split_layers(self.num_layers)
+            contains_key = (
+                chunk_key if use_kvcodec_layerwise_overlap else keys_multi_layer[0]
+            )
+            # Only check the first layer for normal layerwise storage. Kvcodec
+            # stores all encoded video groups under the original chunk key.
+            if self.storage_manager.contains(contains_key):
                 continue
 
             # Allocate the memory object
@@ -445,6 +564,7 @@ class LMCacheEngine:
             starts.append(start)
             ends.append(end)
             keys.append(keys_multi_layer)
+            base_keys.append(chunk_key)
             memory_objs.append(memory_objs_multi_layer)
             tot_token_num += num_tokens
 
@@ -468,10 +588,67 @@ class LMCacheEngine:
 
             next(mem_obj_generator)
 
-            for layer_id in range(self.num_layers):
-                yield
-                next(mem_obj_generator)
-                self.storage_manager.batched_put(keys[layer_id], memory_objs[layer_id])
+            if use_kvcodec_layerwise_overlap:
+                serializer = self._get_serializer("kvcodec")
+                layers_per_video = 3
+                num_videos = (self.num_layers + layers_per_video - 1) // layers_per_video
+                encoded_groups = [
+                    [None] * num_videos
+                    for _ in range(len(base_keys))
+                ]
+                pending_encode_futures = []
+
+                for layer_id in range(self.num_layers):
+                    yield
+                    next(mem_obj_generator)
+
+                    is_group_end = (
+                        (layer_id + 1) % layers_per_video == 0
+                        or layer_id == self.num_layers - 1
+                    )
+                    if not is_group_end:
+                        continue
+
+                    group_start = layer_id - (layer_id % layers_per_video)
+                    group_end = layer_id + 1
+                    video_idx = group_start // layers_per_video
+                    for chunk_idx in range(len(base_keys)):
+                        group_objs = [
+                            memory_objs[group_layer][chunk_idx]
+                            for group_layer in range(group_start, group_end)
+                        ]
+                        future = self._submit_kvcodec_layer_group(
+                            serializer,
+                            group_objs,
+                            group_start,
+                        )
+                        pending_encode_futures.append(
+                            (future, chunk_idx, video_idx, group_start, group_end)
+                        )
+                    logger.info(
+                        "Submitted kvcodec encode group layers [%d, %d) for %d chunks",
+                        group_start,
+                        group_end,
+                        len(base_keys),
+                    )
+
+                for future, chunk_idx, video_idx, group_start, group_end in (
+                    pending_encode_futures
+                ):
+                    encoded_groups[chunk_idx][video_idx] = future.result()
+                    logger.info(
+                        "Finished kvcodec encode group layers [%d, %d) for chunk %d",
+                        group_start,
+                        group_end,
+                        chunk_idx,
+                    )
+
+                self._put_kvcodec_encoded_groups(base_keys, encoded_groups)
+            else:
+                for layer_id in range(self.num_layers):
+                    yield
+                    next(mem_obj_generator)
+                    self.storage_manager.batched_put(keys[layer_id], memory_objs[layer_id])
         else:
             # If no cache are found, we still need to yield to avoid
             # `StopIteration`
@@ -666,13 +843,21 @@ class LMCacheEngine:
                 request_configs=request_configs,
             ):
                 assert isinstance(key, CacheEngineKey)
-                
-                location = self.storage_manager.contains(key)
+
+                chunk_key = CacheEngineKey(
+                    key.fmt,
+                    key.model_name,
+                    key.world_size,
+                    key.worker_id,
+                    key.chunk_hash,
+                    key.request_configs,
+                )
+                location = self.storage_manager.contains(chunk_key)
                 if location is None:
                     break
                 
                 ret_mask[start:end] = True
-                block_mapping[location].append((key, start, end))
+                block_mapping[location].append((chunk_key, start, end))
 
         if len(block_mapping) == 0:
             # No cache found
@@ -1601,6 +1786,10 @@ class LMCacheEngine:
         if self._decode_dispatcher is not None:
             self._decode_dispatcher.shutdown()
             self._decode_dispatcher = None
+
+        if self._kvcodec_layerwise_executor is not None:
+            self._kvcodec_layerwise_executor.shutdown(wait=True)
+            self._kvcodec_layerwise_executor = None
 
         if self.lmcache_worker is not None:
             self.lmcache_worker.close()
