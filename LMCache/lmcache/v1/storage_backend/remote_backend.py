@@ -489,9 +489,14 @@ class RemoteBackend(StorageBackendInterface):
             )
             return None
         t2 = time.perf_counter()
-        self.stats_monitor.update_interval_remote_time_to_get_sync((t2 - t1) * 1000)
+        get_ms = (t2 - t1) * 1000
+        self.stats_monitor.update_interval_remote_time_to_get_sync(get_ms)
         if memory_obj is None:
             return None
+        logger.info(
+            f"[KV_BENCH] serialized_layer_get bytes={memory_obj.get_size()} "
+            f"get_ms={get_ms:.3f} layer_idx={layer_idx} key={new_key}"
+        )
         return memory_obj
 
     # Liang: 添加批量获取序列化数据，用于kvcodec的异步layerwise加载

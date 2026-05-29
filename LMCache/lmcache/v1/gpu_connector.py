@@ -726,12 +726,39 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
         self.device = kwargs["device"]
 
         self.kvcaches: Optional[List[torch.Tensor]] = None
+        self.page_buffer_size = 0
+        self.vllm_two_major = True
 
         # All sizes are in bytes
         self.element_size = torch.tensor([], dtype=self.dtype).element_size()
 
         self.load_stream = torch.cuda.Stream()
         self.store_stream = torch.cuda.Stream()
+
+    def _update_kvcache_layout(self, kv_caches):
+        # flash attention: [2, num_blocks, block_size, num_heads, head_size]
+        # flash infer: [num_blocks, 2, block_size, num_heads, head_size]
+        assert kv_caches[0].shape[0] == 2 or kv_caches[0].shape[1] == 2, (
+            "The kv_caches should have shape [num_layers, 2, num_blocks, "
+            "block_size, num_heads, head_size] or "
+            "[num_layers, num_blocks, 2, block_size, num_heads, head_size]"
+        )
+
+        self.vllm_two_major = kv_caches[0].shape[0] == 2
+        if self.vllm_two_major:
+            k_cache_shape_per_layer = kv_caches[0][0].shape
+        else:
+            k_cache_shape_per_layer = kv_caches[0][:, 0].shape
+
+        self.page_buffer_size = (
+            k_cache_shape_per_layer[0] * k_cache_shape_per_layer[1]
+        )
+        return k_cache_shape_per_layer
+
+    def initialize_kvcaches_ptr(self, **kwargs):
+        super().initialize_kvcaches_ptr(**kwargs)
+        if self.kvcaches is not None:
+            self._update_kvcache_layout(self.kvcaches)
 
     def _lazy_initialize_buffer(self, kv_caches):
         """
@@ -740,30 +767,15 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
         the gpu buffer size in gpu connector.
         Also, the first request might be a bit slower due to buffer creation.
         """
+        # NOTE (Jiayi): We use the first layer to determine the gpu buffer size.
+        # NOTE (Jiayi): Using the exact number of tokens in the first layer
+        # is okay since fragmentation shouldn't exist in the `gpu_buffer_allocator`
+        # in layerwise mode.
+        k_cache_shape_per_layer = self._update_kvcache_layout(kv_caches)
+        max_tokens = self.page_buffer_size
+
         if self.use_gpu and self.gpu_buffer_allocator is None:
             logger.info("Lazily initializing GPU buffer.")
-            # NOTE (Jiayi): We use the first layer to determine the gpu buffer size.
-            # NOTE (Jiayi): Using the exact number of tokens in the first layer
-            # is okay since fragmentation shouldn't exist in the `gpu_buffer_allocator`
-            # in layerwise mode.
-
-            # flash attention: [num_layers, 2, num_blocks, block_size,
-            # num_heads, head_size]
-            # flash infer: [num_layers, num_blocks, 2, block_size, num_heads, head_size]
-            assert kv_caches[0].shape[0] == 2 or kv_caches[0].shape[1] == 2, (
-                "The kv_caches should have shape [num_layers, 2, num_blocks, "
-                "block_size, num_heads, head_size] or "
-                "[num_layers, num_blocks, 2, block_size, num_heads, head_size]"
-            )
-
-            self.vllm_two_major = kv_caches[0].shape[0] == 2
-
-            if self.vllm_two_major:
-                k_cache_shape_per_layer = kv_caches[0][0].shape
-            else:
-                k_cache_shape_per_layer = kv_caches[0][:, 0].shape
-            max_tokens = k_cache_shape_per_layer[0] * k_cache_shape_per_layer[1]
-
             logger.info(f"Lazily initializing GPU buffer (max tokens={max_tokens}).")
             num_elements = k_cache_shape_per_layer.numel() * 2
             gpu_buffer_size = num_elements * self.element_size

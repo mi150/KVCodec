@@ -28,6 +28,23 @@ from lmcache.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 
 logger = init_logger(__name__)
 
+
+def _shape_for_wire(shape: torch.Size) -> torch.Size:
+    """The socket protocol carries four shape dims; pad logical 3D KV_T2D."""
+    if len(shape) > 4:
+        raise ValueError(f"Shape dimension should be <= 4, got {shape}")
+    if len(shape) == 4:
+        return shape
+    return torch.Size(list(shape) + [1] * (4 - len(shape)))
+
+
+def _shape_from_wire(shape: torch.Size, fmt: MemoryFormat) -> torch.Size:
+    """Restore layerwise raw KV_T2D shape after four-dim wire transport."""
+    if fmt == MemoryFormat.KV_T2D and len(shape) == 4 and shape[-1] == 1:
+        return torch.Size(shape[:-1])
+    return shape
+
+
 # Liang: 添加带宽模拟器，用于模拟不同网络条件下的数据传输，不完善，后续需要优化
 class BandwidthSimulator:
     """
@@ -125,8 +142,9 @@ class LMCServerConnector(RemoteConnector):
 
         # TODO(Jiayi): Format will be used once we support
         # compressed memory format
+        logical_shape = _shape_from_wire(meta.shape, meta.fmt)
         memory_obj = self.local_cpu_backend.allocate(
-            meta.shape,
+            logical_shape,
             meta.dtype,
             meta.fmt,
         )
@@ -159,7 +177,7 @@ class LMCServerConnector(RemoteConnector):
             return BytesBufferMemoryObj(
                 bytes(buffer),
                 MemoryObjMetadata(
-                    shape=meta.shape,
+                    shape=logical_shape,
                     dtype=meta.dtype,
                     address=0,
                     phy_size=n,
@@ -248,7 +266,7 @@ class LMCServerConnector(RemoteConnector):
                 # 完整数据包 = 头部 + 所有层数据
                 kv_bytes = header + layer_data
                 
-                kv_shape = memory_obj[0].get_shape()
+                kv_shape = _shape_for_wire(memory_obj[0].get_shape())
                 kv_dtype = memory_obj[0].get_dtype()
                 memory_format = memory_obj[0].get_memory_format()
                 
@@ -260,7 +278,7 @@ class LMCServerConnector(RemoteConnector):
                 header = struct.pack('q', 0)  # 层数为0表示单个chunk
                 kv_bytes = header + memory_obj.byte_array
                 
-                kv_shape = memory_obj.get_shape()
+                kv_shape = _shape_for_wire(memory_obj.get_shape())
                 kv_dtype = memory_obj.get_dtype()
                 memory_format = memory_obj.get_memory_format()
         

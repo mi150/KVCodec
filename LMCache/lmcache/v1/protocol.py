@@ -9,13 +9,13 @@ import struct
 import torch
 
 # First Party
-from lmcache.utils import CacheEngineKey
+from lmcache.utils import CacheEngineKey, LayerCacheEngineKey
 from lmcache.v1.memory_management import MemoryFormat
 from lmcache.logging import init_logger
 
 logger = init_logger(__name__)
 
-MAX_KEY_LENGTH = 150
+MAX_KEY_LENGTH = 512
 
 
 class ClientCommand(IntEnum):
@@ -179,9 +179,15 @@ class ClientMetaMessage:
         )
         # Convert -1 back to None
         layer_idx = layer_idx_val if layer_idx_val >= 0 else None
+        key_str = key.decode().strip()
+        parts = key_str.split("@")
+        if len(parts) >= 6 and "%" not in parts[5]:
+            cache_key = LayerCacheEngineKey.from_string(key_str)
+        else:
+            cache_key = CacheEngineKey.from_string(key_str)
         return ClientMetaMessage(
             ClientCommand(command),
-            CacheEngineKey.from_string(key.decode().strip()),
+            cache_key,
             length,
             MemoryFormat(fmt),
             INT_TO_DTYPE[dtype],

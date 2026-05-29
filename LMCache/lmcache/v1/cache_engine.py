@@ -818,6 +818,8 @@ class LMCacheEngine:
         logger.info(f"[PIPELINE] Setting signal for layer: {deserialize_signal}")
         if deserialize_signal is not None and req_id is not None:
             logger.info(f"[PIPELINE] Initialized pipeline signal for request {req_id}")
+
+        self.gpu_connector.initialize_kvcaches_ptr(**kwargs)
         
         t = time.perf_counter()
         if mask is not None:
@@ -1326,6 +1328,7 @@ class LMCacheEngine:
         starts = []
         ends = []
         keys = []
+        locations = []
 
         request_configs = kwargs.get("request_configs")
         if request_configs is not None and len(request_configs) != 0:
@@ -1340,12 +1343,14 @@ class LMCacheEngine:
             keys_multi_layer = key.split_layers(self.num_layers)
 
             # NOTE: Only check the first layer
-            if not self.storage_manager.contains(keys_multi_layer[0]):
+            location = self.storage_manager.contains(keys_multi_layer[0])
+            if location is None:
                 break
 
             starts.append(start)
             ends.append(end)
             keys.append(keys_multi_layer)
+            locations.append(location)
 
             ret_mask[start:end] = True
 
@@ -1353,7 +1358,9 @@ class LMCacheEngine:
             # Transpose the keys into layer major format
             keys_layer_major = [list(row) for row in zip(*keys, strict=False)]
 
-            get_generator = self.storage_manager.layerwise_batched_get(keys_layer_major)
+            get_generator = self.storage_manager.layerwise_batched_get(
+                keys_layer_major, location=locations
+            )
 
             assert isinstance(
                 self.gpu_connector,

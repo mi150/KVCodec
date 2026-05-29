@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from collections import OrderedDict
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -10,6 +10,7 @@ from typing import (
     List,
     Optional,
     Sequence,
+    Union,
 )
 import asyncio
 import functools
@@ -212,6 +213,10 @@ class StorageManager:
         self.enable_pd = config.enable_pd
 
         self.allocator_backend = self._get_allocator_backend(config)
+        self.async_serializer = AsyncSerializer(self.allocator_backend, self.loop)
+        self.layerwise_get_executor = ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="lmcache-layerwise-get"
+        )
         if config.local_cpu:
             self.local_cpu_backend = self.storage_backends["LocalCPUBackend"]
 
@@ -408,10 +413,30 @@ class StorageManager:
                 return memory_objs
         return None
 
+    def _layerwise_batched_get_blocking(
+        self,
+        keys: List[CacheEngineKey],
+        locations: List[str],
+    ) -> List[Optional[MemoryObj]]:
+        memory_objs: List[Optional[MemoryObj]] = [None] * len(keys)
+        grouped: OrderedDict[str, list[tuple[int, CacheEngineKey]]] = OrderedDict()
+        for idx, (key, location) in enumerate(zip(keys, locations, strict=False)):
+            grouped.setdefault(location, []).append((idx, key))
+
+        for location, indexed_keys in grouped.items():
+            backend = self.storage_backends[location]
+            group_indices = [idx for idx, _ in indexed_keys]
+            group_keys = [key for _, key in indexed_keys]
+            group_objs = backend.batched_get_blocking(group_keys)
+            for idx, memory_obj in zip(group_indices, group_objs, strict=False):
+                memory_objs[idx] = memory_obj
+
+        return memory_objs
+
     def layerwise_batched_get(
         self,
         keys: List[List[CacheEngineKey]],
-        location: Optional[str] = None,
+        location: Optional[Union[str, List[str]]] = None,
     ) -> Generator[Future, None, None]:
         """
         Non-blocking function to get the memory objects into the storages
@@ -425,21 +450,27 @@ class StorageManager:
 
         :return: A generator that yields a future for each layer.
         """
+        if not keys:
+            return
+
+        num_chunks = len(keys[0])
         if location is None:
-            location = "LocalCPUBackend"
+            locations = ["LocalCPUBackend"] * num_chunks
+        elif isinstance(location, list):
+            locations = location
+        else:
+            locations = [location] * num_chunks
+
+        if len(locations) != num_chunks:
+            raise ValueError(
+                f"Expected {num_chunks} layerwise locations, got {len(locations)}"
+            )
 
         for keys_multi_chunk in keys:
-            # Retrieve all chunks for one layer
-            backend = self.storage_backends[location]
-            # TODO(Jiayi): need to make async loading and layerwise compatible
-            task = asyncio.run_coroutine_threadsafe(
-                self.async_serializer.run(
-                    backend.batched_get_non_blocking(
-                        "fake_lookup_id", keys_multi_chunk
-                    ),
-                    len(keys_multi_chunk),
-                ),
-                self.loop,
+            # Retrieve all chunks for one layer. Use blocking backend APIs in a
+            # worker thread so remote backends still deserialize before GPU copy.
+            task = self.layerwise_get_executor.submit(
+                self._layerwise_batched_get_blocking, keys_multi_chunk, locations
             )
             yield task
 
@@ -737,6 +768,8 @@ class StorageManager:
         return True
 
     def close(self):
+        self.layerwise_get_executor.shutdown(wait=True)
+
         for backend in self.storage_backends.values():
             backend.close()
 

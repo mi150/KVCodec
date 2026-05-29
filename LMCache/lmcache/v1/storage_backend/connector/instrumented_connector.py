@@ -39,9 +39,9 @@ class InstrumentedRemoteConnector(RemoteConnector):
         end = time.perf_counter()
         self._stats_monitor.update_interval_remote_time_to_put((end - begin) * 1000)
         self._stats_monitor.update_interval_remote_write_metrics(obj_size)
-        logger.debug(
-            f"[{self.name}]Bytes offloaded: {obj_size / 1e6:.3f} MBytes "
-            f"in {(end - begin) * 1000:.3f}ms"
+        put_ms = (end - begin) * 1000
+        logger.info(
+            f"[KV_BENCH] remote_put bytes={obj_size} put_ms={put_ms:.3f} key={key}"
         )
 
     # Liang: 修改get方法，添加layer_idx参数，支持layer-wise执行
@@ -53,9 +53,10 @@ class InstrumentedRemoteConnector(RemoteConnector):
         if memory_obj is not None:
             obj_size = memory_obj.get_size()
             self._stats_monitor.update_interval_remote_read_metrics(obj_size)
-            logger.debug(
-                f"[{self.name}]Bytes loaded: {obj_size / 1e6:.3f} MBytes "
-                f"in {(end - begin) * 1000:.3f}ms"
+            get_ms = (end - begin) * 1000
+            logger.info(
+                f"[KV_BENCH] remote_get bytes={obj_size} get_ms={get_ms:.3f} "
+                f"layer_idx={layer_idx} key={key}"
             )
         return memory_obj
 
@@ -111,12 +112,36 @@ class InstrumentedRemoteConnector(RemoteConnector):
     async def batched_get(
         self, keys: List[CacheEngineKey]
     ) -> List[Optional[MemoryObj]]:
-        return await self._connector.batched_get(keys)
+        begin = time.perf_counter()
+        memory_objs = await self._connector.batched_get(keys)
+        end = time.perf_counter()
+        get_ms = (end - begin) * 1000
+        obj_size = sum(obj.get_size() for obj in memory_objs if obj is not None)
+        self._stats_monitor.update_interval_remote_time_to_get(get_ms)
+        if obj_size > 0:
+            self._stats_monitor.update_interval_remote_read_metrics(obj_size)
+        logger.info(
+            f"[KV_BENCH] remote_batched_get count={len(keys)} "
+            f"bytes={obj_size} get_ms={get_ms:.3f}"
+        )
+        return memory_objs
 
     async def batched_put(
         self, keys: List[CacheEngineKey], memory_objs: List[MemoryObj]
     ):
-        return await self._connector.batched_put(keys, memory_objs)
+        obj_size = sum(obj.get_size() for obj in memory_objs if obj is not None)
+        begin = time.perf_counter()
+        result = await self._connector.batched_put(keys, memory_objs)
+        end = time.perf_counter()
+        put_ms = (end - begin) * 1000
+        self._stats_monitor.update_interval_remote_time_to_put(put_ms)
+        if obj_size > 0:
+            self._stats_monitor.update_interval_remote_write_metrics(obj_size)
+        logger.info(
+            f"[KV_BENCH] remote_batched_put count={len(keys)} "
+            f"bytes={obj_size} put_ms={put_ms:.3f}"
+        )
+        return result
 
     def remove_sync(self, key: CacheEngineKey) -> bool:
         return self._connector.remove_sync(key)
