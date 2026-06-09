@@ -10,6 +10,8 @@ export KV_CODEC_QUANT_WORKERS=32
 export KV_CODEC_ENCODE_WORKERS=4
 export KV_CODEC_LAYERWISE_WORKERS=3
 export KV_CODEC_FFMPEG_THREADS=16
+# export KV_CODEC_DUMP_VIDEO_DIR=/workspace/repos/vllm-10.2/LMCache/examples/cachegen/kvcodec_llama33_20k_all_worker0 
+# export KV_CODEC_DUMP_VIDEO_LIMIT=27 
 vllm serve "$MODEL_DIR" \
     --port 8071 \
     --gpu-memory-utilization 0.7 \

@@ -177,8 +177,8 @@ class LMCacheEngine:
 
         # Multi-process decode dispatcher (lazy init — needs CUDA context)
         self.kvcodec_num_workers = config.extra_config.get(
-            "kvcodec_num_workers", 5
-        ) if config.extra_config else 5
+            "kvcodec_num_workers", 7
+        ) if config.extra_config else 7
         self._decode_dispatcher: Optional[DecodeDispatcher] = None
         self.kvcodec_layerwise_workers = self._get_kvcodec_layerwise_workers()
         self._kvcodec_layerwise_executor: Optional[ThreadPoolExecutor] = None

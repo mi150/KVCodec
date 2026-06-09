@@ -12,7 +12,12 @@ from typing import Optional, List, Union
 
 import torch
 
-from .data_types import DecodeTask, DecodeLLM265Task, DecodeResult
+from .data_types import (
+    DecodeTask,
+    DecodeLLM265Task,
+    DecodeNvdecProfileTask,
+    DecodeResult,
+)
 from .ipc_utils import get_ipc_handle
 from .worker import _decode_worker_main
 
@@ -151,6 +156,17 @@ class DecodeDispatcher:
             page_buffer_size=page_buffer_size,
             delta_keys=delta_keys.cpu().numpy().tobytes(),
             delta_values=delta_values.cpu().numpy().tobytes(),
+        )
+        self.task_queue.put(task)
+        return task_id
+
+    def submit_nvdec_profile_task(self, video_bytes: bytes) -> str:
+        """Submit a task that profiles only GStreamer/NVDEC decode."""
+        task_id = uuid.uuid4().hex[:12]
+        task = DecodeNvdecProfileTask(
+            task_id=task_id,
+            video_bytes=video_bytes,
+            gpu_id=self.gpu_id,
         )
         self.task_queue.put(task)
         return task_id

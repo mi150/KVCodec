@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import uuid
 import time
+import fcntl
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 # First Party
 from lmcache.config import LMCacheEngineMetadata
@@ -18,6 +20,8 @@ from lmcache.v1.storage_backend.naive_serde.kvcodec_basics import KVCodecConfig
 from lmcache.v1.storage_backend.naive_serde.serde import Serializer
 
 logger = init_logger(__name__)
+
+_kvcodec_dump_video_thread_lock = threading.Lock()
 
 
 class KVCodecSerializer(Serializer):
@@ -33,6 +37,7 @@ class KVCodecSerializer(Serializer):
         # self.dummy = config.dummy  # Jinghan: 添加 dummy 参数
         self.dummy = False
         self.model_name = metadata.model_name
+        self.worker_id = metadata.worker_id
         self.kv_shape = metadata.kv_shape
         # 从 kv_shape 中提取 num_heads 和 head_size
         # kv_shape = (num_layer, 2, chunk_size, num_kv_head, head_size)
@@ -429,6 +434,117 @@ class KVCodecSerializer(Serializer):
             video_bytes = f.read()
         return video_bytes
 
+    def _maybe_dump_debug_video(
+        self,
+        video_bytes: bytes,
+        reshape_params: dict,
+        head_num: int,
+        num_layers_in_video: int,
+        chunk_idx: int,
+    ) -> None:
+        """Optionally persist encoded KVCodec video bytes for offline decode profiling."""
+        dump_dir = os.environ.get("KV_CODEC_DUMP_VIDEO_DIR")
+        if not dump_dir:
+            return
+
+        dump_worker_id = os.environ.get("KV_CODEC_DUMP_VIDEO_WORKER_ID")
+        if dump_worker_id is not None:
+            try:
+                if int(dump_worker_id) != int(self.worker_id):
+                    return
+            except ValueError:
+                logger.warning(
+                    "Ignore invalid KV_CODEC_DUMP_VIDEO_WORKER_ID=%r, expected integer",
+                    dump_worker_id,
+                )
+                return
+
+        raw_limit = os.environ.get("KV_CODEC_DUMP_VIDEO_LIMIT", "1")
+        try:
+            dump_limit = int(raw_limit)
+        except ValueError:
+            logger.warning(
+                "Ignore invalid KV_CODEC_DUMP_VIDEO_LIMIT=%r, expected integer",
+                raw_limit,
+            )
+            return
+        if dump_limit <= 0:
+            return
+
+        try:
+            os.makedirs(dump_dir, exist_ok=True)
+            lock_path = os.path.join(dump_dir, ".kvcodec_dump_video.lock")
+            count_path = os.path.join(dump_dir, ".kvcodec_dump_video_count")
+
+            with _kvcodec_dump_video_thread_lock:
+                with open(lock_path, "a+", encoding="utf-8") as lock_file:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                    try:
+                        dumped_count = 0
+                        if os.path.exists(count_path):
+                            try:
+                                with open(count_path, "r", encoding="utf-8") as f:
+                                    dumped_count = int((f.read() or "0").strip())
+                            except ValueError:
+                                logger.warning(
+                                    "Reset invalid KVCodec dump count file: %s",
+                                    count_path,
+                                )
+                                dumped_count = 0
+
+                        if dumped_count >= dump_limit:
+                            return
+
+                        dump_index = dumped_count + 1
+                        seq_len = int(
+                            reshape_params.get("original_length", self.chunk_size)
+                        )
+                        model_slug = self.model_name.split("/")[-1]
+                        is_llama33_70b = "llama-3.3" in self.model_name.lower()
+
+                        if is_llama33_70b and seq_len == 20000 and int(head_num) == 2:
+                            if dump_index == 1 and int(num_layers_in_video) == 3:
+                                filename = (
+                                    "kvcodec_llama33_70b_seq20000_"
+                                    "head2_layers3_first.mp4"
+                                )
+                            else:
+                                filename = (
+                                    "kvcodec_llama33_70b_seq20000_"
+                                    f"head2_layers{num_layers_in_video}_"
+                                    f"worker{self.worker_id}_dump{dump_index:04d}.mp4"
+                                )
+                        else:
+                            filename = (
+                                f"kvcodec_{model_slug}_seq{seq_len}_head{head_num}_"
+                                f"layers{num_layers_in_video}_worker{self.worker_id}_"
+                                f"chunk{chunk_idx}_dump{dump_index:04d}.mp4"
+                            )
+                        output_path = os.path.join(dump_dir, filename)
+                        tmp_path = f"{output_path}.tmp.{os.getpid()}"
+
+                        with open(tmp_path, "wb") as f:
+                            f.write(video_bytes)
+                        os.replace(tmp_path, output_path)
+
+                        count_tmp_path = f"{count_path}.tmp.{os.getpid()}"
+                        with open(count_tmp_path, "w", encoding="utf-8") as f:
+                            f.write(str(dump_index))
+                        os.replace(count_tmp_path, count_path)
+
+                        logger.info(
+                            "Dumped KVCodec encoded video for profiling: %s "
+                            "(%d bytes, %d/%d)",
+                            output_path,
+                            len(video_bytes),
+                            dump_index,
+                            dump_limit,
+                        )
+                    finally:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        except Exception as e:
+            logger.warning("Failed to dump KVCodec debug video: %s", e)
+
     def _encode_single_chunk(
         self, encode_h264_k_chunk, encode_h264_v_chunk, head_num, layer_idx,
         temp_dir, chunk_idx, resolution=None, ffmpeg_threads=None
@@ -461,6 +577,13 @@ class KVCodecSerializer(Serializer):
             # 编码
             video_bytes = self.compress_tensor_to_h265_lossless(
                 test_kv, output_video_path, layer_idx, ffmpeg_threads=ffmpeg_threads
+            )
+            self._maybe_dump_debug_video(
+                video_bytes,
+                reshape_params_k,
+                head_num,
+                int(encode_h264_k_chunk.shape[1]),
+                chunk_idx,
             )
             
             # 清理中间tensor

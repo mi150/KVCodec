@@ -46,6 +46,14 @@ class DecodeLLM265Task:
 
 
 @dataclass
+class DecodeNvdecProfileTask:
+    task_id: str
+    video_bytes: bytes
+    gpu_id: int
+    submit_time_ns: int = field(default_factory=time.perf_counter_ns)
+
+
+@dataclass
 class DecodeProfile:
     queue_wait_ms: float = 0.0
     ipc_open_ms: float = 0.0

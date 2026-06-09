@@ -12,8 +12,61 @@ from typing import Optional
 
 import torch
 
-from .data_types import DecodeTask, DecodeLLM265Task, DecodeResult, DecodeProfile
+from .data_types import (
+    DecodeTask,
+    DecodeLLM265Task,
+    DecodeNvdecProfileTask,
+    DecodeResult,
+    DecodeProfile,
+)
 from .ipc_utils import tensor_from_ipc
+
+
+def _process_nvdec_profile_task(
+    task: 'DecodeNvdecProfileTask',
+    result_queue: mp.Queue,
+    gpu_id: int,
+):
+    """Run only the GStreamer/NVDEC decode profile for one MP4 payload."""
+    import lmcache.c_ops as c_ops
+
+    profile = DecodeProfile()
+    t_start = time.perf_counter()
+    profile.queue_wait_ms = (t_start - task.submit_time_ns / 1e9) * 1000
+
+    temp_path = None
+    try:
+        t0 = time.perf_counter()
+        tmp_fd, temp_path = tempfile.mkstemp(suffix=".mp4")
+        os.write(tmp_fd, task.video_bytes)
+        os.close(tmp_fd)
+        profile.ipc_open_ms = (time.perf_counter() - t0) * 1000
+
+        if not hasattr(c_ops, "run_gst_decode_profile"):
+            raise RuntimeError("run_gst_decode_profile is not available")
+
+        duration_sec, _frame_count = c_ops.run_gst_decode_profile(
+            temp_path, gpu_id
+        )
+        profile.pipeline_ms = duration_sec * 1000
+        profile.total_ms = (time.perf_counter() - t_start) * 1000
+        result_queue.put(
+            DecodeResult(task_id=task.task_id, success=True, profile=profile)
+        )
+
+    except Exception as e:
+        profile.total_ms = (time.perf_counter() - t_start) * 1000
+        result_queue.put(
+            DecodeResult(
+                task_id=task.task_id,
+                success=False,
+                error_msg=str(e),
+                profile=profile,
+            )
+        )
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 
 def _process_llm265_task(
@@ -180,6 +233,10 @@ def _decode_worker_main(
         task = task_queue.get()
         if task is None:  # sentinel: shutdown
             break
+
+        if isinstance(task, DecodeNvdecProfileTask):
+            _process_nvdec_profile_task(task, result_queue, gpu_id)
+            continue
 
         if isinstance(task, DecodeLLM265Task):
             _process_llm265_task(task, result_queue, gpu_id, kv_cache_tensors_cache)
