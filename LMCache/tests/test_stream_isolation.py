@@ -8,7 +8,6 @@ Verifies that:
 3. Decoded KV values are correct after stream isolation changes
 
 Requires: CUDA GPU, GStreamer with nvv4l2decoder, compiled lmcache.c_ops
-Test env: source /data/miliang/vllm-10.2/vllm/.venv/bin/activate
 Run: CUDA_VISIBLE_DEVICES=2 pytest LMCache/tests/test_stream_isolation.py -v
 """
 

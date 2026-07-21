@@ -568,12 +568,6 @@ class RemoteBackend(StorageBackendInterface):
         self.stats_monitor.update_interval_remote_time_to_get_sync((t2 - t1) * 1000)
         # TODO(jinghan): 保存传输时间数据到文件中以供后续计算不同带宽传输时间使用
         logger.info(f"Batched get serialized takes {(t2 - t1) * 1000:.6f} msec")
-        # 保存传输时间到文件
-        try:
-            with open("/data/miliang/vllm-10.2/LMCache/examples/cachegen/bench_ttft.txt", "a") as f:
-                f.write(f"Batched get serialized takes {(t2 - t1) * 1000:.6f} msec\n")
-        except Exception as ex:
-            logger.warning(f"Failed to write transfer time to file: {ex}")
         
         # Return serialized data WITHOUT deserializing
         return memory_objs

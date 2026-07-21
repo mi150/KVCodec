@@ -184,8 +184,6 @@ class LMCServerConnector(RemoteConnector):
         if duration > 0:
             bandwidth = received / duration / (1024 * 1024)  # MB/s
             logger.info(f"Received all data: {received} bytes in {duration:.6f} seconds (Bandwidth: {bandwidth:.2f} MB/s)")
-            # with open("/data/miliang/vllm-10.2/LMCache/examples/cachegen/time_1gbps.txt", "a") as f:
-            #     f.write(f"Received all data: {received} bytes in {duration:.6f} seconds (Bandwidth: {bandwidth:.2f} MB/s)\n")
         else:
             logger.info(f"Received all data: {received} bytes in {duration:.6f} seconds (Duration too short to calculate bandwidth)")
         return memory_obj

@@ -403,7 +403,6 @@ class KVCodecSerializer(Serializer):
             # 为每个chunk生成独立的输出文件路径，避免并发写入冲突
             random_filename = f"kvcodec_output_{uuid.uuid4().hex}_chunk_{chunk_idx}.mp4"
             output_video_path = os.path.join(temp_dir, random_filename)
-            # output_video_path_lossless = os.path.join("/data/miliang/vllm-10.2/LMCache/examples/cachegen", "lossless_origin.mp4")
             # Reshape key和value
             test_k, reshape_params_k = self.reshape(encode_h264_k_chunk, head_num)
             test_v, reshape_params_v = self.reshape(encode_h264_v_chunk, head_num)

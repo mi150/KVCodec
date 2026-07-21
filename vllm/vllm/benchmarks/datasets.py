@@ -570,7 +570,7 @@ class RandomDataset(BenchmarkDataset):
         # prompt = tokenizer.decode(re_encoded_sequence)
         # total_input_len = len(re_encoded_sequence)
         # return prompt, total_input_len
-        # jsonl_path = "/data/miliang/vllm-10.2/hotpotwikiqa_mixup_256k.jsonl" #124行
+        # jsonl_path = "hotpotwikiqa_mixup_256k.jsonl" #124行
         # line_number = (input_len + 1) // 10000  # 例如: 9999->1, 19999->2, 29999->3 
         # with open(jsonl_path, 'r', encoding='utf-8') as f:
         #     for i in range(line_number):
@@ -579,7 +579,7 @@ class RandomDataset(BenchmarkDataset):
         #             f.seek(0)
         #             line = f.readline()
         #     data = json.loads(line)
-        jsonl_path = "/data/miliang/vllm-10.2/LMCache/examples/cachegen/trace/hotpotwikiqa_mixup_256k.jsonl"
+        jsonl_path = "LMCache/examples/cachegen/trace/hotpotwikiqa_mixup_256k.jsonl"
         lines = []
         with open(jsonl_path, 'r', encoding='utf-8') as f:
             for _ in range(2):
@@ -2735,7 +2735,7 @@ class LongContextDataset(BenchmarkDataset):
     DEFAULT_OUTPUT_LEN = 128
     DEFAULT_DISCRETE_LENS = [20000, 40000, 60000, 100000, 150000, 200000, 250000, 300000]
     DEFAULT_RANDOM_THRESHOLD = 40000
-    DEFAULT_FIXED_FILE = "/data/miliang/vllm-10.2/LMCache/examples/cachegen/trace/hotpotwikiqa_mixup_256k.jsonl"
+    DEFAULT_FIXED_FILE = "/LMCache/examples/cachegen/trace/hotpotwikiqa_mixup_256k.jsonl"
 
     def __init__(
         self,
@@ -2893,7 +2893,7 @@ class LongContextDataset(BenchmarkDataset):
             prompt = tokenizer.decode(token_sequence) 
            
         else:
-            jsonl_path = "/data/miliang/vllm-10.2/LMCache/examples/cachegen/trace/hotpotwikiqa_mixup_256k.jsonl"
+            jsonl_path = "LMCache/examples/cachegen/trace/hotpotwikiqa_mixup_256k.jsonl"
             lines = []
             with open(jsonl_path, 'r', encoding='utf-8') as f:
                 for _ in range(2):

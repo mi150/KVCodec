@@ -1,7 +1,7 @@
 from ctypes import Structure, POINTER, CDLL, addressof, sizeof, memmove, byref
 from ctypes import c_uint, c_int, c_ulong, c_void_p, c_bool
 
-nvbufsurface = CDLL('/opt/nvidia/deepstream/deepstream-7.1/lib/libnvbufsurface.so')
+nvbufsurface = CDLL('/opt/nvidia/deepstream/deepstream-9.1/lib/libnvbufsurface.so')
 
 max_planes = 4
 structure_padding = 4
