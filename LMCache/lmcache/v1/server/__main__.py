@@ -20,7 +20,6 @@ from lmcache.v1.server.storage_backend import CreateStorageBackend
 
 logger = init_logger(__name__)
 
-
 class LMCacheServer:
     def __init__(self, host, port, device):
         self.host = host
@@ -56,35 +55,31 @@ class LMCacheServer:
                         t0 = time.perf_counter()
                         s = self.receive_all(client_socket, meta.length)
                         t1 = time.perf_counter()
-                        
-                        # 解析数据包，提取层信息
-                        # 格式：[层数(8字节)] + [每层大小(8字节)*N] + [所有层数据]
+
                         import struct
 
-                        # 读取层数
                         num_layers = struct.unpack('q', s[0:8])[0]
                         offset = 8
 
                         if num_layers > 0:
-                            # 有多层数据，读取每层大小
+
                             layer_sizes = []
                             for i in range(num_layers):
                                 size = struct.unpack('q', s[offset:offset+8])[0]
                                 layer_sizes.append(size)
                                 offset += 8
-                            
-                            # 分割数据成多层（确保每层是 bytearray）
+
                             layer_data_list = []
                             for size in layer_sizes:
-                                layer_data = bytearray(s[offset:offset+size])  # 显式转换为 bytearray
+                                layer_data = bytearray(s[offset:offset+size])
                                 layer_data_list.append(layer_data)
                                 offset += size
                             
                             logger.info(f"Received {num_layers} layers, sizes: {layer_sizes}")
                             self.data_store.put(meta, layer_data_list)
                         else:
-                            # 单个chunk（向后兼容）
-                            single_data = bytearray(s[8:])  # 跳过层数标记(8字节)，确保是 bytearray
+
+                            single_data = bytearray(s[8:])
                             logger.info(f"Received single chunk, size: {len(single_data)}")
                             self.data_store.put(meta, single_data)
                         
@@ -187,7 +182,6 @@ class LMCacheServer:
         finally:
             self.server_socket.close()
 
-
 def main():
     # Standard
     import sys
@@ -205,7 +199,6 @@ def main():
 
     server = LMCacheServer(host, port, device)
     server.run()
-
 
 if __name__ == "__main__":
     main()

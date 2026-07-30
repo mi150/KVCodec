@@ -12,4 +12,4 @@ vllm serve meta-llama/Llama-3.3-70B-Instruct \
     --no-enable-prefix-caching \
     --kv-transfer-config \
     '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_consumer"}' \
-    # kv_consumer仅拉取，不存储； kv_producer存储不拉取；kv_both存储并拉取
+    # kv_consumer only fetches, kv_producer only stores, and kv_both does both.

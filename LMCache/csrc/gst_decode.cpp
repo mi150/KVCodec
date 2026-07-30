@@ -21,15 +21,13 @@
 
 // DeepStream NvBufSurface
 #include <nvbufsurface.h>
-// 颜色空间/格式转换
+
 #include <nvbufsurftransform.h>
 
-// LMCache kernel声明
 #include "mem_kernels.cuh"
 
 namespace {
 
-// 全局GStreamer初始化标志和互斥锁
 static std::mutex gst_init_mutex;
 static std::atomic<bool> gst_initialized{false};
 
@@ -63,7 +61,7 @@ static void nvbuf_unlock(int gpu_id) {
   if (fd >= 0) flock(fd, LOCK_UN);
 }
 
-// 确保GStreamer只初始化一次（线程安全）
+// Initialize GStreamer once across all decode threads.
 static void ensure_gst_init() {
   if (!gst_initialized.load()) {
     std::lock_guard<std::mutex> lock(gst_init_mutex);
@@ -75,7 +73,7 @@ static void ensure_gst_init() {
 }
 
 struct DecodeContext {
-  at::Tensor output_buffer; // 仅支持 5D: [num_layers, 2, seq_len, headnum, headdim]
+  at::Tensor output_buffer;  // [num_layers, 2, seq_len, heads, head_dim]
   int st;
   int end;
   int seq_len;
@@ -86,27 +84,25 @@ struct DecodeContext {
   cudaStream_t decode_stream;
 
   std::pair<at::Tensor, at::Tensor> reverse_one_frame(const at::Tensor& frame) {
-    // 基于新的 reshape 编码函数的逆向操作
-    // 编码时输入: (seq_len, 2, head_num * 128)，其中 2 是 K 和 V 通道
-    // 视频帧格式: (H, W, 3) = (target_group_dim, height_repeat_times * feature_dim, 3)
+    // Reverse the encoder layout from an RGB frame back to K/V tokens.
+    // The encoded input is [seq_len, 2, head_num * 128], and the frame is
+    // [target_group_dim, height_repeat_times * feature_dim, 3].
     
-    at::Tensor f = frame;  // 输入是单帧: [H, W, 3]
+    at::Tensor f = frame;
 
     // f shape: [target_group_dim, width, 3]
-    // 其中 width = height_repeat_times * feature_dim
-    const int64_t target_group_dim = f.size(0);  // 800 (head_num=8) 或 2000 (head_num=32)
-    const int64_t width = f.size(1);
-    const int64_t C = f.size(2);  // 通道数 = 3
 
-    // 根据 headnum 计算参数
+    const int64_t target_group_dim = f.size(0);
+    const int64_t width = f.size(1);
+    const int64_t C = f.size(2);
+
     const int64_t head_num = static_cast<int64_t>(headnum);
     const int64_t head_dim = 128;
     const int64_t feature_dim = 128 * head_num / 8;
     const int64_t height_repeat_times = (headnum == 8) ? 5 : 2;
     const int64_t repeat_times = target_group_dim / 8;
 
-    // 从 seq_len 计算 chunk_length 和 chunk_length_per_repeat
-    // 编码时会进行 padding 使其能被整除
+    // Reproduce the encoder's padding and chunk partitioning.
     int64_t padded_length = seq_len;
     if (padded_length % height_repeat_times != 0) {
       padded_length = ((padded_length / height_repeat_times) + 1) * height_repeat_times;
@@ -117,19 +113,12 @@ struct DecodeContext {
     }
     const int64_t chunk_length_per_repeat = chunk_length / repeat_times;
 
-    // 单帧解码：帧形状 (H, W, 3) = (target_group_dim, width, 3)
-    // H 方向包含 repeat_times 个块，每块 8 个头
-    // W 方向包含 height_repeat_times 个部分，每部分 feature_dim 个特征
-    
-    // Step 1: 重塑单帧数据
     // (target_group_dim, width, 3) -> (repeat_times, 8, height_repeat_times, feature_dim, 3)
     at::Tensor t = f.reshape({repeat_times, 8, height_repeat_times, feature_dim, C});
-    
-    // Step 2: permute 和 reshape 恢复 head 维度
+
     // (repeat_times, 8, height_repeat_times, feature_dim, 3) -> (3, repeat_times, height_repeat_times, 8, feature_dim)
     t = t.permute({4, 0, 2, 1, 3});  // [3, repeat_times, height_repeat_times, 8, feature_dim]
-    
-    // Step 3: 恢复 head_num 维度
+
     // (3, repeat_times, height_repeat_times, 8, feature_dim) -> (3, repeat_times, height_repeat_times, 8, head_num/8, head_dim)
     t = t.reshape({C, repeat_times, height_repeat_times, 8, head_num / 8, head_dim});
     // -> (3, repeat_times, height_repeat_times, head_num/8, 8, head_dim)
@@ -137,57 +126,51 @@ struct DecodeContext {
     // -> (3, repeat_times, height_repeat_times, head_num, head_dim)
     t = t.reshape({C, repeat_times, height_repeat_times, head_num, head_dim});
 
-    // Step 4: 截取前 2 通道 (K 和 V)
     t = t.narrow(0, 0, 2);  // [2, repeat_times, height_repeat_times, head_num, head_dim]
-    
-    // Step 5: 重排为 [tokens_per_frame, 2, head_num, head_dim]
-    // 每帧包含 repeat_times * height_repeat_times 个 tokens
+
     const int64_t tokens_per_frame = repeat_times * height_repeat_times;
     t = t.permute({1, 2, 0, 3, 4});  // [repeat_times, height_repeat_times, 2, head_num, head_dim]
     t = t.reshape({tokens_per_frame, 2, head_num, head_dim});
 
-    // 计算当前帧对应的原始序列索引
+    // Recover the original sequence positions represented by this frame.
     auto device = f.device();
     
     at::Tensor repeat_indices = at::arange(repeat_times, at::TensorOptions().dtype(at::kLong).device(device));
     at::Tensor hr_indices = at::arange(height_repeat_times, at::TensorOptions().dtype(at::kLong).device(device));
-    
-    // 构建索引网格 [repeat_times, height_repeat_times]
+
     at::Tensor r_grid = repeat_indices.unsqueeze(1);  // [repeat_times, 1]
     at::Tensor hr_grid = hr_indices.unsqueeze(0);     // [1, height_repeat_times]
-    
-    // 原始 length 位置 = hr * chunk_length + frame_count + r * chunk_length_per_repeat
+
     at::Tensor idxs_tensor = hr_grid * chunk_length + frame_count + r_grid * chunk_length_per_repeat;
     idxs_tensor = idxs_tensor.flatten();  // [tokens_per_frame]
 
-    // 限制索引范围，避免越界
     idxs_tensor = at::clamp(idxs_tensor, 0, static_cast<int64_t>(seq_len) - 1);
 
     return {t, idxs_tensor};
   }
 };
 
-// 新增：支持直接传输到paged memory的解码上下文
+// Decode context for writing reconstructed KV data directly to paged memory.
 struct DecodeContextDirect {
-  int st;                       // 起始层
-  int end;                      // 结束层
-  int seq_len;                  // 序列长度
-  int gpu_id;                   // GPU设备ID
-  int headnum;                  // 注意力头数
-  int headdim;                  // 每个头的维度
-  int frame_count;              // 当前处理的帧数
-  int page_buffer_size;         // page buffer大小
+  int st;
+  int end;
+  int seq_len;
+  int gpu_id;
+  int headnum;
+  int headdim;
+  int frame_count;
+  int page_buffer_size;
   
-  at::Tensor kv_cache_pointers; // [num_layers] 每层的page buffer指针
-  at::Tensor slot_mapping;      // [seq_len] 完整的slot映射
-  at::Device paged_device;      // paged memory所在的设备
+  at::Tensor kv_cache_pointers;  // [num_layers] page-buffer pointers
+  at::Tensor slot_mapping;       // [seq_len] position-to-slot mapping
+  at::Device paged_device;
   
-  // 量化缩放因子: shape [num_layers], 每层一个全局最大值
+  // Per-layer quantization scales.
   c10::optional<at::Tensor> max_key_tensor;
   c10::optional<at::Tensor> max_value_tensor;
-  int bins;                     // 量化的 bins 数量
+  int bins;
   
-  // reshape参数（来自encoder）
+  // Reshape metadata emitted by the encoder.
   int original_length;
   int head_num;
   int head_repeat_times;
@@ -200,76 +183,60 @@ struct DecodeContextDirect {
 
   std::pair<at::Tensor, at::Tensor> reverse_one_frame(const at::Tensor& frame) {
 
-    // 基于新的 reshape 编码函数的逆向操作（使用回传的参数）
-    // 视频帧格式: (H, W, 3) = (target_group_dim, width, 3)
+    // Reverse the encoder layout using the serialized reshape metadata.
     
-    at::Tensor f = frame;  // 输入是单帧: [H, W, 3]
+    at::Tensor f = frame;
 
     // f shape: [target_group_dim, width, 3]
-    const int64_t C = f.size(2);  // 通道数 = 3
+    const int64_t C = f.size(2);
     const int64_t width = f.size(1);
     const int64_t head_dim_val = static_cast<int64_t>(headdim);
-    
-    // 从参数推算 num_groups: target_group_dim = repeat_times * num_groups
+
     const int64_t num_groups = target_group_dim / repeat_times;
-    // feature_dim 从 width 推算: width = height_repeat_times * feature_dim
+
     const int64_t feature_dim = width / height_repeat_times;
     
     at::Tensor t;
     
     if (head_repeat_times > 0) {
-      // head_num < 8 的情况：使用 head_repeat_times 扩展
-      // 编码时：view(3, length, head_num * head_repeat_times, 128 // head_repeat_times)
-      
-      // Step 1: 重塑单帧数据
+      // For fewer than eight heads, merge the repeated head dimension back
+      // into head_dim.
+
       // (target_group_dim, width, 3) -> (repeat_times, num_groups, height_repeat_times, feature_dim, 3)
       t = f.reshape({repeat_times, num_groups, height_repeat_times, feature_dim, C});
       
       // Step 2: permute
       t = t.permute({4, 0, 2, 1, 3});  // [3, repeat_times, height_repeat_times, num_groups, feature_dim]
-      
-      // Step 3: 恢复 head_num 维度
-      // num_groups = headnum * head_repeat_times，需要拆分
-      // feature_dim = 128 / head_repeat_times，需要和 head_repeat_times 合并回 head_dim
+
       t = t.reshape({C, repeat_times, height_repeat_times, static_cast<int64_t>(headnum), head_repeat_times, feature_dim});
-      // 合并 head_repeat_times 和 feature_dim 回到 head_dim
+
       t = t.reshape({C, repeat_times, height_repeat_times, static_cast<int64_t>(headnum), head_dim_val});
-      
-      // Step 4: 截取前 2 通道 (K 和 V)
+
       t = t.narrow(0, 0, 2);
-      
-      // Step 5: 重排为 [tokens_per_frame, 2, head_num, head_dim]
+
       const int64_t tokens_per_frame = repeat_times * height_repeat_times;
       t = t.permute({1, 2, 0, 3, 4});
       t = t.reshape({tokens_per_frame, 2, static_cast<int64_t>(headnum), head_dim_val});
     } else {
-      // head_num >= 8 的情况
-      // 编码时：view(3, length, 8, 128*head_num//8) 然后重排
+      // For eight or more heads, reverse the encoder's eight-head grouping.
 
-      // Step 1: 重塑单帧数据
       // (target_group_dim, width, 3) -> (repeat_times, 8, height_repeat_times, feature_dim, 3)
       t = f.reshape({repeat_times, num_groups, height_repeat_times, feature_dim, C});
-      
-      // Step 2: permute 和 reshape 恢复 head 维度
+
       t = t.permute({4, 0, 2, 1, 3});  // [3, repeat_times, height_repeat_times, num_groups, feature_dim]
-      
-      // Step 3: 恢复 head_num 维度
-      // 编码时: view(3, length, head_num//8, 8, 128) -> permute -> view(3, length, 8, 128*head_num//8)
-      // 逆向: view(3, repeat_times, height_repeat_times, 8, head_num//8, 128) -> permute 
+
       t = t.reshape({C, repeat_times, height_repeat_times, num_groups, head_num / num_groups, head_dim_val});
-      t = t.permute({0, 1, 2, 4, 3, 5});  // 交换 num_groups 和 head_num/num_groups
+      t = t.permute({0, 1, 2, 4, 3, 5});
       t = t.reshape({C, repeat_times, height_repeat_times, static_cast<int64_t>(head_num), head_dim_val});
 
-      // Step 4: 截取前 2 通道 (K 和 V)
       t = t.narrow(0, 0, 2);  // [2, repeat_times, height_repeat_times, head_num, head_dim]
-      
-      // Step 5: 重排为 [tokens_per_frame, 2, head_num, head_dim]
+
       const int64_t tokens_per_frame = repeat_times * height_repeat_times;
       t = t.permute({1, 2, 0, 3, 4});
       t = t.reshape({tokens_per_frame, 2, static_cast<int64_t>(head_num), head_dim_val});
     }
 
-    // 计算当前帧对应的原始序列索引（使用回传的chunk_length和chunk_length_per_repeat）
+    // Recover original sequence positions from the serialized chunk layout.
     auto device = f.device();
     const int64_t tokens_per_frame = repeat_times * height_repeat_times;
     
@@ -278,8 +245,7 @@ struct DecodeContextDirect {
     
     at::Tensor r_grid = repeat_indices.unsqueeze(1);
     at::Tensor hr_grid = hr_indices.unsqueeze(0);
-    
-    // 使用回传的参数计算索引
+
     at::Tensor idxs_tensor = hr_grid * chunk_length + frame_count + r_grid * chunk_length_per_repeat;
     idxs_tensor = idxs_tensor.flatten();
     idxs_tensor = at::clamp(idxs_tensor, 0, static_cast<int64_t>(original_length) - 1);
@@ -289,7 +255,7 @@ struct DecodeContextDirect {
 };
 
 static at::Tensor buffer_to_image_tensor(GstBuffer* buf, int gpu_id) {
-  // 确保当前 CUDA 设备与解码/输出使用的 gpu_id 一致
+  // Keep tensor allocation and surface copies on the decode GPU.
   c10::cuda::CUDAGuard device_guard(gpu_id);
 
   GstMapInfo map;
@@ -384,19 +350,12 @@ static GstPadProbeReturn on_frame_probed(GstPad* pad, GstPadProbeInfo* info, gpo
   at::Tensor t = restored.first;   // [tokens_per_frame, 2, head_num, headdim]
   at::Tensor idxs = restored.second;
 
-  // 将 uint8 转为 float16
   t = t.to(at::kHalf);
 
-  // t 的形状: [tokens_per_frame, 2, headnum, headdim]
-  // 第二维的 2 是 K 和 V 通道
-  // 转置为 [2, tokens_per_frame, headnum, headdim] 以匹配 output_buffer 的格式
   at::Tensor t_perm = t.permute({1, 0, 2, 3}).contiguous();  // [2, tokens_per_frame, headnum, headdim]
 
-  // 目标缓冲区: [num_layers, 2, seq_len, headnum, headdim]
-  // 对于每一层，写入相同的数据（因为每个视频文件对应单层）
   TORCH_CHECK(ctx->output_buffer.dim() == 5, "output_buffer must be 5D [L,2,T,H,D]");
-  
-  // 假设每个视频对应 [st, end) 范围的层，每层写入相同的 KV 数据
+
   for (int layer_idx = ctx->st; layer_idx < ctx->end; ++layer_idx) {
     at::Tensor dest = ctx->output_buffer.index({
         layer_idx,
@@ -412,9 +371,8 @@ static GstPadProbeReturn on_frame_probed(GstPad* pad, GstPadProbeInfo* info, gpo
   return GST_PAD_PROBE_OK;
 }
 
-// 新的回调函数：直接传输到paged memory
+// Decode each frame and transfer the reconstructed KV data to paged memory.
 static GstPadProbeReturn on_frame_probed_direct(GstPad* pad, GstPadProbeInfo* info, gpointer user_data) {
-  // return GST_PAD_PROBE_OK; // 先注释掉，等后续测试稳定后再删除旧的回调函数
   if (!(info->type & GST_PAD_PROBE_TYPE_BUFFER)) {
     return GST_PAD_PROBE_OK;
   }
@@ -422,7 +380,7 @@ static GstPadProbeReturn on_frame_probed_direct(GstPad* pad, GstPadProbeInfo* in
   GstBuffer* buf = GST_PAD_PROBE_INFO_BUFFER(info);
   if (!buf) return GST_PAD_PROBE_OK;
 
-  // 设置专用CUDA stream，避免使用legacy default stream (stream 0)
+  // Use a dedicated stream instead of the legacy default stream.
   at::cuda::CUDAStreamGuard stream_guard(
       at::cuda::getStreamFromExternal(ctx->decode_stream, ctx->gpu_id));
 
@@ -431,66 +389,51 @@ static GstPadProbeReturn on_frame_probed_direct(GstPad* pad, GstPadProbeInfo* in
   at::Tensor t = restored.first;   // [tokens_per_frame, 2, headnum, headdim]
   at::Tensor idxs = restored.second;
 
-  // t 的形状: [tokens_per_frame, 2, headnum, headdim]
-  // 第二维的 2 是 K 和 V 通道
   const int64_t tokens_per_frame = t.size(0);
 
-  // 反量化：将 uint8 转换回原始浮点值
+  // Dequantize uint8 K/V values entirely on the GPU.
   if (ctx->max_key_tensor.has_value() && ctx->max_value_tensor.has_value()) {
-    // 将 t 转换为 float32 以便计算
+
     t = t.to(at::kFloat);
-    
-    // 获取 max_tensors (已经在正确的 GPU 上)
-    at::Tensor max_key = ctx->max_key_tensor.value();  // shape: [1] 或 [num_layers]
+
+    at::Tensor max_key = ctx->max_key_tensor.value();
     at::Tensor max_value = ctx->max_value_tensor.value();
     
-    // 反量化公式: original = (quantized - offset) * (max_value / C)
+    // original = (quantized - offset) * (scale / C)
     const float C = static_cast<float>(ctx->bins / 2 - 1);
     const float offset = static_cast<float>(ctx->bins / 2 - 1);
-    
-    // t 的形状: [tokens_per_frame, 2, headnum, headdim]
-    // 对于单层视频，使用对应层的 max 值
-    // 使用 GPU tensor 操作来避免 .item() 触发的 CUDA 同步
-    // max_key[0] 和 max_value[0] 保持在 GPU 上
+
+    // Keep scale selection on the GPU to avoid synchronization from .item().
     at::Tensor max_k_tensor = max_key.index({0}).reshape({1, 1, 1}) / C;
     at::Tensor max_v_tensor = max_value.index({0}).reshape({1, 1, 1}) / C;
-    
-    // 拆分 key 和 value
+
     at::Tensor t_key = t.select(1, 0);    // [tokens_per_frame, headnum, headdim]
     at::Tensor t_value = t.select(1, 1);  // [tokens_per_frame, headnum, headdim]
-    
-    // 反量化 - 使用广播操作，全部在 GPU 上完成
+
     t_key = (t_key - offset) * max_k_tensor;
     t_value = (t_value - offset) * max_v_tensor;
-    
-    // 重新组合: [tokens_per_frame, 2, headnum, headdim]
+
     t = at::stack({t_key, t_value}, 1);
   } else {
-    // 没有量化信息，直接转换
+
     t = t.to(at::kFloat);
   }
-  
-  // 转换为 float16
+
   t = t.to(at::kHalf);
 
-  // 准备传输的数据
-  // t 的形状: [tokens_per_frame, 2, headnum, headdim]
-  // 需要扩展为: [num_layers, 2, tokens_per_frame, headnum * headdim]
+  // Convert [tokens, 2, heads, head_dim] to the sparse-transfer layout
+  // [num_layers, 2, tokens, heads * head_dim].
   const int num_layers = ctx->end - ctx->st;
   const int64_t curr_tokens_per_frame = t.size(0);
   const int64_t curr_headnum = t.size(2);
   const int64_t curr_headdim = t.size(3);
-  
-  // 先合并 headnum 和 headdim: [tokens_per_frame, 2, headnum * headdim]
+
   at::Tensor t_merged = t.view({curr_tokens_per_frame, 2, curr_headnum * curr_headdim});
-  
-  // 转置为 [2, tokens_per_frame, headnum * headdim]
+
   at::Tensor t_perm = t_merged.permute({1, 0, 2});
-  
-  // 扩展层维度: [num_layers, 2, tokens_per_frame, headnum * headdim]
+
   at::Tensor frame_kv = t_perm.unsqueeze(0).expand({num_layers, -1, -1, -1}).contiguous();
 
-  // 调用sparse_frame_kv_transfer kernel直接传输到paged memory
   sparse_frame_kv_transfer(
       frame_kv,
       idxs,
@@ -525,7 +468,7 @@ static gboolean on_error(GstBus* bus, GstMessage* msg, gpointer user_data) {
 
 } // namespace
 
-// 仅用于计数的 probe，供 profile 使用
+// Count decoded frames without materializing output tensors during profiling.
 static GstPadProbeReturn on_frame_probed_count_only(GstPad* pad, GstPadProbeInfo* info, gpointer user_data) {
   if (!(info->type & GST_PAD_PROBE_TYPE_BUFFER)) {
     return GST_PAD_PROBE_OK;
@@ -604,7 +547,6 @@ void decode_video_to_tensors_cpp(const std::string& video_file,
   TORCH_CHECK(output_buffer.is_cuda(), "output_buffer must be a CUDA tensor");
   TORCH_CHECK(output_buffer.is_contiguous(), "output_buffer must be contiguous");
 
-  // 确保GStreamer已初始化（线程安全）
   ensure_gst_init();
 
   cudaStream_t decode_stream;
@@ -631,7 +573,7 @@ void decode_video_to_tensors_cpp(const std::string& video_file,
       "fakesink name=fakesink sync=0 async=0";
 
   GError* err = nullptr;
-  GstElement* pipeline = gst_parse_launch(pipeline_desc.c_str(), &err); // 创建pipeline
+  GstElement* pipeline = gst_parse_launch(pipeline_desc.c_str(), &err);
   if (!pipeline) {
     std::string msg = err ? std::string(err->message) : std::string("failed to create pipeline");
     if (err) g_error_free(err);
@@ -648,7 +590,6 @@ void decode_video_to_tensors_cpp(const std::string& video_file,
   gst_object_unref(sink_pad);
   gst_object_unref(fakesink);
 
-  // 为每个线程创建独立的GMainContext以避免冲突
   GMainContext* context = g_main_context_new();
   g_main_context_push_thread_default(context);
   
@@ -668,7 +609,6 @@ void decode_video_to_tensors_cpp(const std::string& video_file,
   gst_object_unref(bus);
   gst_object_unref(pipeline);
 
-  // 清理线程的GMainContext
   g_main_context_pop_thread_default(context);
   g_main_context_unref(context);
 }
@@ -735,7 +675,7 @@ void decode_video_to_tensor_simple_cpp(
     g_main_context_pop_thread_default(context);
     g_main_context_unref(context);
 }
-// 新增：直接传输到paged memory的解码函数
+// Decode a video and write the reconstructed KV values to paged memory.
 void decode_video_to_paged_memory_cpp(
     const std::string& video_file,
     const at::Tensor& kv_cache_pointers,
@@ -751,19 +691,16 @@ void decode_video_to_paged_memory_cpp(
   TORCH_CHECK(kv_cache_pointers.is_cuda(), "kv_cache_pointers must be a CUDA tensor");
   TORCH_CHECK(slot_mapping.is_cuda(), "slot_mapping must be a CUDA tensor");
 
-  // 确保GStreamer已初始化（线程安全）
   ensure_gst_init();
   cudaStream_t decode_stream;
   cudaStreamCreateWithFlags(&decode_stream, cudaStreamNonBlocking);
 
-  // 计算 bins (假设固定为 256，可以作为参数传入)
-  int bins = 256;  // 默认量化 bins
+  int bins = 256;
   
-  // 从reshape_params tensor中提取参数（如果提供）
-  // reshape_params_tensor 是一个 int64 tensor，shape为[8]
-  // 顺序: [original_length, head_num, head_repeat_times, height_repeat_times, 
+  // reshape_params stores:
+  // [original_length, head_num, head_repeat_times, height_repeat_times,
   //        chunk_length, target_group_dim, repeat_times, chunk_length_per_repeat]
-  int original_length = seq_len;  // 默认值
+  int original_length = seq_len;
   int head_num = headnum;
   int head_repeat_times = -1;
   int height_repeat_times = (headnum == 8) ? 5 : 2;
@@ -787,7 +724,7 @@ void decode_video_to_paged_memory_cpp(
     chunk_length_per_repeat = static_cast<int>(data[7]);
   }
   
-  // 向后兼容：没有reshape_params时使用旧的计算逻辑
+  // Reconstruct legacy reshape parameters when metadata is unavailable.
   if (chunk_length == 0) {
     int64_t padded_length = seq_len;
     if (padded_length % height_repeat_times != 0) {
@@ -849,12 +786,11 @@ void decode_video_to_paged_memory_cpp(
     throw std::runtime_error("failed to get fakesink");
   }
   GstPad* sink_pad = gst_element_get_static_pad(fakesink, "sink");
-  // 使用新的回调函数
   gst_pad_add_probe(sink_pad, GST_PAD_PROBE_TYPE_BUFFER, on_frame_probed_direct, &ctx, nullptr);
   gst_object_unref(sink_pad);
   gst_object_unref(fakesink);
 
-  // 为每个线程创建独立的GMainContext以避免冲突
+  // Use a thread-local GMainContext to isolate concurrent decoders.
   GMainContext* context = g_main_context_new();
   g_main_context_push_thread_default(context);
   
@@ -874,7 +810,6 @@ void decode_video_to_paged_memory_cpp(
   gst_object_unref(bus);
   gst_object_unref(pipeline);
 
-  // 清理线程的GMainContext
   g_main_context_pop_thread_default(context);
   g_main_context_unref(context);
 }

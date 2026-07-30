@@ -13,31 +13,28 @@ end_token = "</think>"
 
 REASONING_MODEL_NAME = "Qwen/Qwen3-0.6B"
 
-
 @pytest.fixture(scope="module")
 def qwen3_tokenizer():
     return AutoTokenizer.from_pretrained(REASONING_MODEL_NAME)
 
-
-# 带 <think></think>，非stream
 WITH_THINK = {
     "output": "<think>This is a reasoning section</think>This is the rest",
     "reasoning_content": "This is a reasoning section",
     "content": "This is the rest",
 }
-# 带 <think></think>，stream
+
 WITH_THINK_STREAM = {
     "output": "<think>This is a reasoning section</think>This is the rest",
     "reasoning_content": "This is a reasoning section",
     "content": "This is the rest",
 }
-# 不带 <think></think>，非stream
+
 WITHOUT_THINK = {
     "output": "This is the rest",
     "reasoning_content": None,
     "content": "This is the rest",
 }
-# 不带 <think></think>，stream
+
 WITHOUT_THINK_STREAM = {
     "output": "This is the rest",
     "reasoning_content": None,
@@ -119,7 +116,6 @@ TEST_CASES = [
         id="only_open_tag_stream",
     ),
 ]
-
 
 @pytest.mark.parametrize("streaming, param_dict", TEST_CASES)
 def test_reasoning(

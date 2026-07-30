@@ -27,9 +27,7 @@ else:
     # First Party
     import lmcache.non_cuda_equivalents as lmc_ops
 
-
 logger = init_logger(__name__)
-
 
 class MemoryFormat(Enum):
     UNDEFINED = 0
@@ -70,7 +68,6 @@ class MemoryFormat(Enum):
             return 2
         return 0
 
-
 @dataclass
 class FreeBlock:
     """Metadata class used by the memory allocators"""
@@ -80,7 +77,6 @@ class FreeBlock:
 
     def can_be_coalesced(self, succ: "FreeBlock") -> bool:
         return self.start + self.size == succ.start
-
 
 @dataclass
 class MemoryObjMetadata:
@@ -141,7 +137,6 @@ class MemoryObjMetadata:
         element_size = self.dtype.itemsize  # type: ignore
         size_in_bytes = num_elements * element_size
         return size_in_bytes
-
 
 class MemoryObj(metaclass=abc.ABCMeta):
     """
@@ -296,7 +291,6 @@ class MemoryObj(metaclass=abc.ABCMeta):
         """
         raise NotImplementedError
 
-
 def _allocate_cpu_memory(
     size: int,
     numa_mapping: Optional[NUMAMapping] = None,
@@ -320,7 +314,6 @@ def _allocate_cpu_memory(
     buffer = torch.frombuffer(buf, dtype=torch.uint8)
 
     return buffer
-
 
 class TensorMemoryObj(MemoryObj):
     """
@@ -375,7 +368,7 @@ class TensorMemoryObj(MemoryObj):
         with self.lock:
             self.meta.ref_count -= 1
             if self.meta.ref_count < 0:
-                # Liang: 减少输出warning信息
+
                 # logger.warning(
                 #     f"Ref count of MemoryObj {self.meta.address}"
                 #     f"is negative: {self.meta.ref_count}."
@@ -476,7 +469,6 @@ class TensorMemoryObj(MemoryObj):
         A memory obj can be evicted if it is not pinned and ref_count=1.
         """
         return not self.is_pinned and self.get_ref_count() == 1
-
 
 class BytesBufferMemoryObj(MemoryObj):
     """
@@ -583,7 +575,6 @@ class BytesBufferMemoryObj(MemoryObj):
         """
         return not self.is_pinned
 
-
 class MemoryAllocatorInterface(metaclass=abc.ABCMeta):
     @abc.abstractmethod
     def allocate(
@@ -676,7 +667,6 @@ class MemoryAllocatorInterface(metaclass=abc.ABCMeta):
             True if everything is fine otherwise False
         """
         return True
-
 
 class TensorMemoryAllocator(MemoryAllocatorInterface):
     """
@@ -1014,7 +1004,6 @@ class TensorMemoryAllocator(MemoryAllocatorInterface):
     def __str__(self):
         return "TensorMemoryAllocator"
 
-
 class PagedTensorMemoryAllocator(MemoryAllocatorInterface):
     """
     Implements a paged memory allocator.
@@ -1269,7 +1258,6 @@ class PagedTensorMemoryAllocator(MemoryAllocatorInterface):
         # FIXME: NIXL-related memory leak should be handled somewhere (else).
         del self.buffer
 
-
 class BufferAllocator(MemoryAllocatorInterface):
     """Allocates memory in the pre-allocated pinned memory."""
 
@@ -1321,7 +1309,6 @@ class BufferAllocator(MemoryAllocatorInterface):
 
     def memcheck(self):
         return True
-
 
 class HostMemoryAllocator(MemoryAllocatorInterface):
     """Allocates memory in the pre-allocated Host memory."""
@@ -1398,7 +1385,6 @@ class HostMemoryAllocator(MemoryAllocatorInterface):
 
     def __str__(self):
         return "HostMemoryAllocator"
-
 
 class PinMemoryAllocator(MemoryAllocatorInterface):
     """Allocates memory in the pre-allocated pinned memory."""
@@ -1487,7 +1473,6 @@ class PinMemoryAllocator(MemoryAllocatorInterface):
 
     def __str__(self):
         return "PinMemoryAllocator"
-
 
 class MixedMemoryAllocator(MemoryAllocatorInterface):
     """
@@ -1632,7 +1617,6 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
     def __str__(self):
         return "MixedMemoryAllocator"
 
-
 class GPUMemoryAllocator(MemoryAllocatorInterface):
     """Allocates memory in the pre-allocated GPU memory."""
 
@@ -1721,7 +1705,6 @@ class GPUMemoryAllocator(MemoryAllocatorInterface):
     def __str__(self):
         return "GPUMemoryAllocator"
 
-
 class AdHocMemoryAllocator(MemoryAllocatorInterface):
     """
     AdHocMemoryAllocator is a simple allocator that does not actually
@@ -1807,7 +1790,6 @@ class AdHocMemoryAllocator(MemoryAllocatorInterface):
     def __str__(self):
         return "AdHocMemoryAllocator"
 
-
 class CuFileMemoryAllocator(GPUMemoryAllocator):
     def __init__(self, size: int, device=None):
         # HACK(Jiayi): cufile import is buggy on some hardware
@@ -1832,7 +1814,6 @@ class CuFileMemoryAllocator(GPUMemoryAllocator):
 
     def __str__(self):
         return "CuFileMemoryAllocator"
-
 
 class PagedCpuGpuMemoryAllocator(MemoryAllocatorInterface):
     """

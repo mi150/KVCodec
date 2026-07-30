@@ -6,7 +6,6 @@ nvbufsurface = CDLL('/opt/nvidia/deepstream/deepstream-9.1/lib/libnvbufsurface.s
 max_planes = 4
 structure_padding = 4
 
-
 class NvBufSurfacePlaneParams(Structure):
     _fields_ = [
         ("num_planes", c_uint),
@@ -19,14 +18,12 @@ class NvBufSurfacePlaneParams(Structure):
         ("_reserved", c_void_p * max_planes * structure_padding)
     ]
 
-
 class NvBufSurfaceMappedAddr(Structure):
     _fields_ = [
         ("addr", c_void_p * max_planes),
         ("eglImage", c_void_p),
         ("_reserved", c_void_p * structure_padding)
     ]
-
 
 class NvBufSurfaceParams(Structure):
     _fields_ = [
@@ -45,9 +42,8 @@ class NvBufSurfaceParams(Structure):
     def update_for_rgb(self, width, height):
         self.width = width
         self.height = height
-        self.pitch = width * 3  # RGB每像素3字节
-        self.dataSize = self.pitch * height  # 数据大小
-
+        self.pitch = width * 3
+        self.dataSize = self.pitch * height
 
 class NvBufSurface(Structure):
     _fields_ = [
@@ -59,8 +55,6 @@ class NvBufSurface(Structure):
         ("surfaceList", POINTER(NvBufSurfaceParams)),
         ("_reserved", c_void_p * structure_padding)
     ]
-
-
 
     def __init__(self, gst_map_info):
         nvbufsurface.NvBufSurfaceMemSet(byref(self), -1, -1, 0)

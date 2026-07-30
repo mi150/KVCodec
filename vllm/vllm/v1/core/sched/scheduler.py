@@ -35,16 +35,13 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 
-# Liang: 添加remote_serde config
 from lmcache.integration.vllm.utils import (
     lmcache_get_or_create_config,
 )
 
-# Liang: 导入LayerDeserializeSignal相关函数用于估计解码进度
 from vllm.forward_context import get_signal_for_layer
 
 logger = init_logger(__name__)
-
 
 class Scheduler(SchedulerInterface):
 
@@ -181,11 +178,11 @@ class Scheduler(SchedulerInterface):
             dcp_world_size=self.dcp_world_size,
         )
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
-        # Liang: 添加remote_serde config
+
         self.remote_serde = lmcache_get_or_create_config().remote_serde
 
     def _get_execute_mode(self) -> str:
-        # Liang: 获取执行模式，用于决定是否启用chunk-wise标记，None表示不启用
+
         execute_mode = None
         if self.remote_serde in ("kvcodec"):
             execute_mode = "chunk-wise"
@@ -207,7 +204,7 @@ class Scheduler(SchedulerInterface):
 
         scheduled_new_reqs: list[Request] = []
         scheduled_resumed_reqs: list[Request] = []
-        # Liang: 添加scheduled_remote_kv_reqs用于异步传输
+
         scheduled_remote_kv_reqs: list[Any] = []
         scheduled_running_reqs: list[Request] = []
         preempted_reqs: list[Request] = []
@@ -220,7 +217,7 @@ class Scheduler(SchedulerInterface):
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
         scheduled_spec_decode_tokens: dict[str, list[int]] = {}
-        # Liang: sleep 0.01s将python解释器释放给其他线程
+
         time.sleep(0.01)
         # For logging.
         scheduled_timestamp = time.monotonic()
@@ -350,15 +347,12 @@ class Scheduler(SchedulerInterface):
         # Use a temporary RequestQueue to collect requests that need to be
         # skipped and put back at the head of the waiting queue later
         skipped_waiting_requests = create_request_queue(self.policy)
-        
-        # Liang: 跟踪当前是否有请求正在获取远程KV
+
         num_requests_in_remote_kv_state = sum(
             1 for req in self.waiting 
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         )
-        
-        # Liang: 优先处理远程KV拉取 - 在处理普通waiting请求之前
-        # 检查waiting队列中是否有需要远程KV的请求，这样即使token_budget用尽也能启动远程KV拉取
+
         if (not preempted_reqs and 
             num_requests_in_remote_kv_state == 0 and 
             self.waiting and 
@@ -366,8 +360,7 @@ class Scheduler(SchedulerInterface):
             self.connector is not None):
             
             logger.debug("Checking waiting queue for remote KV requests (high priority).")
-            
-            # 临时队列用于存放检查过但不需要远程KV的请求
+
             temp_skipped = create_request_queue(self.policy)
             found_remote_kv_request = False
             
@@ -399,18 +392,15 @@ class Scheduler(SchedulerInterface):
                     self.waiting.pop_request()
                     temp_skipped.prepend_request(request)
                     continue
-                
-                # 如果没有外部缓存的tokens，跳过这个请求
+
                 if num_external_computed_tokens == 0:
                     self.waiting.pop_request()
                     temp_skipped.prepend_request(request)
                     continue
-                
-                # 找到了需要远程KV的请求，尝试分配内存
+
                 num_computed_tokens = (num_new_local_computed_tokens +
                                       num_external_computed_tokens)
-                
-                # 根据load_kv_async决定num_new_tokens
+
                 if load_kv_async:
                     num_new_tokens = 0
                 else:
@@ -424,8 +414,7 @@ class Scheduler(SchedulerInterface):
                         self.waiting.pop_request()
                         temp_skipped.prepend_request(request)
                         continue
-                
-                # 计算encoder tokens数量
+
                 num_encoder_tokens = 0
                 if self.is_encoder_decoder and request.has_encoder_inputs:
                     assert ("whisper"
@@ -435,8 +424,7 @@ class Scheduler(SchedulerInterface):
                     num_encoder_tokens = MULTIMODAL_REGISTRY.\
                         get_encdec_max_encoder_len(
                         self.vllm_config.model_config)
-                
-                # 尝试分配KV cache
+
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_new_tokens + num_external_computed_tokens,
@@ -448,14 +436,13 @@ class Scheduler(SchedulerInterface):
                 )
                 
                 if new_blocks is None:
-                    # 显存不足，无法分配，将请求放回
+
                     logger.debug("Cannot allocate memory for remote KV request %s",
                                 request.request_id)
                     self.waiting.pop_request()
                     temp_skipped.prepend_request(request)
                     break
-                
-                # 成功分配，更新connector状态
+
                 self.connector.update_state_after_alloc(
                     request,
                     new_computed_blocks + new_blocks,
@@ -490,10 +477,9 @@ class Scheduler(SchedulerInterface):
                                request.request_id)
                     found_remote_kv_request = True
                 else:
-                    # 不需要远程KV，放回临时队列
+
                     temp_skipped.prepend_request(request)
-            
-            # 将临时跳过的请求放回waiting队列
+
             while temp_skipped:
                 req = temp_skipped.pop_request()
                 self.waiting.prepend_request(req)
@@ -513,14 +499,13 @@ class Scheduler(SchedulerInterface):
                     if is_ready:
                         request.status = RequestStatus.WAITING
                         if self.remote_serde in ("kvcodec"):
-                            # Liang: 重新计算 num_new_tokens 以确保正确
+
                             num_new_tokens_for_remote = min(
                                 request.num_tokens - request.num_computed_tokens,
                                 token_budget
                             )
                             if num_new_tokens_for_remote <= 0:
-                                # 如果没有新的 token 需要处理，说明已经完成了 prefill
-                                # 应该进入 decode 阶段，分配 1 个 token
+
                                 num_new_tokens_for_remote = 1
                             
                             request.status = RequestStatus.RUNNING
@@ -528,7 +513,7 @@ class Scheduler(SchedulerInterface):
                             self.waiting.pop_request()
                             self.running.append(request)
                             num_scheduled_tokens[request.request_id] = num_new_tokens_for_remote
-                            # Liang: 需要获取，因为局部变量
+
                             req_to_new_blocks[request.request_id] = (
                                 self.kv_cache_manager.get_blocks(request.request_id))
                             token_budget -= num_new_tokens_for_remote
@@ -585,8 +570,7 @@ class Scheduler(SchedulerInterface):
                             self.waiting.pop_request()
                             skipped_waiting_requests.prepend_request(request)
                             continue
-                        
-                        # Liang: 如果已经有请求在获取远程KV，跳过其他需要远程KV的请求
+
                         if (num_external_computed_tokens > 0 and 
                             num_requests_in_remote_kv_state > 0):
                             logger.debug(
@@ -707,7 +691,7 @@ class Scheduler(SchedulerInterface):
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
                     num_requests_in_remote_kv_state += 1
                     continue
-                # Liang: 如果remote_serde是kvcodec或cachegen，将请求状态设置为WAITING_FOR_REMOTE_KVS
+
                 elif self.remote_serde in ("kvcodec") and num_external_computed_tokens > 0:
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
                     num_requests_in_remote_kv_state += 1
@@ -720,10 +704,10 @@ class Scheduler(SchedulerInterface):
                     scheduled_new_reqs.append(request)
                 elif request.status == RequestStatus.PREEMPTED:
                     scheduled_resumed_reqs.append(request)
-                # Liang: 添加scheduled_remote_kv_reqs到meta
+
                 elif request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                     skipped_waiting_requests.prepend_request(request)
-                    # Liang: 如果request status为WAITING_FOR_REMOTE_KVS，则将request添加到scheduled_remote_kv_reqs
+
                     req_to_new_blocks[request.request_id] = (
                         self.kv_cache_manager.get_blocks(request.request_id))
                     request.num_computed_tokens = num_computed_tokens

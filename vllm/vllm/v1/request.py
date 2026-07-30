@@ -19,7 +19,6 @@ if TYPE_CHECKING:
     from vllm.lora.request import LoRARequest
     from vllm.v1.core.kv_cache_utils import BlockHash
 
-
 class Request:
 
     def __init__(
@@ -118,8 +117,7 @@ class Request:
         if block_hasher is not None:
             self.get_hash_new_full_blocks = partial(block_hasher, self)
             self.block_hashes = self.get_hash_new_full_blocks()
-        
-        # Liang: 添加num_new_tokens中间变量
+
         self.num_new_tokens = 0
 
     @classmethod
@@ -200,7 +198,6 @@ class Request:
         events, self.events = self.events, []
         return events
 
-
 class RequestStatus(enum.IntEnum):
     """Status of a request."""
     WAITING = enum.auto()
@@ -226,7 +223,6 @@ class RequestStatus(enum.IntEnum):
     def get_finished_reason(
             status: "RequestStatus") -> Union[FinishReason, None]:
         return _FINISHED_REASON_MAP.get(status)
-
 
 # Mapping of finished statuses to their finish reasons.
 # NOTE: The ignored requests are the requests whose prompt lengths

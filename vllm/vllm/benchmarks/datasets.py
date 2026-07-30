@@ -67,7 +67,6 @@ logger = logging.getLogger(__name__)
 # Data Classes
 # -----------------------------------------------------------------------------
 
-
 @dataclass
 class SampleRequest:
     """
@@ -83,11 +82,9 @@ class SampleRequest:
     lora_request: Optional[LoRARequest] = None
     request_id: Optional[str] = None
 
-
 # -----------------------------------------------------------------------------
 # Benchmark Dataset Base Class
 # -----------------------------------------------------------------------------
-
 
 class BenchmarkDataset(ABC):
     DEFAULT_SEED = 0
@@ -213,7 +210,6 @@ class BenchmarkDataset(ABC):
                 for processing the dataset's text.
             num_requests (int): The number of sample requests to generate.
             request_id_prefix (str) The prefix of request_id.
-            
 
         Returns:
             list[SampleRequest]: A list of sample requests generated from the
@@ -256,11 +252,9 @@ class BenchmarkDataset(ABC):
             logger.info("Oversampled requests to reach %d total samples.",
                         num_requests)
 
-
 # -----------------------------------------------------------------------------
 # Utility Functions and Global Caches
 # -----------------------------------------------------------------------------
-
 
 def is_valid_sequence(
     prompt_len: int,
@@ -288,15 +282,12 @@ def is_valid_sequence(
     return not (prompt_too_short or output_too_short or prompt_too_long
                 or combined_too_long)
 
-
 @cache
 def lora_path_on_disk(lora_path: str) -> str:
     return get_adapter_absolute_path(lora_path)
 
-
 # Global cache for LoRA tokenizers.
 lora_tokenizer_cache: dict[int, AnyTokenizer] = {}
-
 
 def process_image(image: Any) -> Mapping[str, Any]:
     """
@@ -341,7 +332,6 @@ def process_image(image: Any) -> Mapping[str, Any]:
     raise ValueError(f"Invalid image input {image}. Must be a PIL.Image.Image"
                      " or str or dictionary with raw image bytes.")
 
-
 def process_video(video: Any) -> Mapping[str, Any]:
     """
     Process a single video input and return a multimedia content dictionary.
@@ -380,7 +370,6 @@ def process_video(video: Any) -> Mapping[str, Any]:
 # -----------------------------------------------------------------------------
 # Random Dataset Implementation (Synthetic Data)
 # -----------------------------------------------------------------------------
-
 
 class RandomDataset(BenchmarkDataset):
     """
@@ -555,8 +544,7 @@ class RandomDataset(BenchmarkDataset):
         the encoded sequence is truncated before being decode again.
         """
         # Read the line from the JSONL file based on input_len
-        # jinghan: 修改读取数据逻辑：10k长度读第1行，20k长度读第2行，30k长度读第3行，以此类推
-        # random-input-len为10000时input_len为9999
+
         # inner_seq = ((offset + index + np.arange(input_len)) 
         #     % vocab_size).tolist()
         # token_sequence = prefix_token_ids + inner_seq
@@ -570,12 +558,11 @@ class RandomDataset(BenchmarkDataset):
         # prompt = tokenizer.decode(re_encoded_sequence)
         # total_input_len = len(re_encoded_sequence)
         # return prompt, total_input_len
-        # jsonl_path = "hotpotwikiqa_mixup_256k.jsonl" #124行
-        # line_number = (input_len + 1) // 10000  # 例如: 9999->1, 19999->2, 29999->3 
+
         # with open(jsonl_path, 'r', encoding='utf-8') as f:
         #     for i in range(line_number):
         #         line = f.readline()
-        #         if not line: # 如果文件行数不够，循环回第一行
+
         #             f.seek(0)
         #             line = f.readline()
         #     data = json.loads(line)
@@ -589,7 +576,7 @@ class RandomDataset(BenchmarkDataset):
                 lines.append(line.strip())
         data = lines
         # Add input_len as prefix to the prompt
-        # 将 input_len 向下取整到最近的万位，例如20010->20000
+
         prompt = f"{data}"
         total_input_len = prefix_len + int(input_len)
         # Calculate total input length based on tokenized prompt
@@ -602,7 +589,6 @@ class RandomDataset(BenchmarkDataset):
         if re_encoded_sequence_len != total_input_len:
             prompt += " hello" * (total_input_len - re_encoded_sequence_len)
         return prompt, total_input_len
-
 
 # -----------------------------------------------------------------------------
 # MultiModalDataset Implementation
@@ -653,7 +639,6 @@ class RandomMultiModalDataset(RandomDataset):
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
-
 
     def generate_synthetic_image(self, width: int, height: int) -> Image.Image:
         """Generate synthetic PIL image with random RGB values.
@@ -708,7 +693,6 @@ class RandomMultiModalDataset(RandomDataset):
         total = sum(bucket_config.values())
         return {k: v / total for k, v in bucket_config.items()}
 
-
     def generate_mm_item(self, 
                          mm_item_config: tuple[int, int, int],
                          ) -> Mapping[str, Any]:
@@ -731,7 +715,6 @@ class RandomMultiModalDataset(RandomDataset):
         else:
             raise ValueError(f"Invalid multimodal item configuration: "
                              f"{mm_item_config}")
-
 
     def get_mm_item_sampling_params(
         self,
@@ -868,7 +851,6 @@ class RandomMultiModalDataset(RandomDataset):
                 bucket_config_copy = self.normalize_bucket_config(
                                         bucket_config_copy)
 
-
     def sample(
         self,
         tokenizer: PreTrainedTokenizerBase,
@@ -968,7 +950,6 @@ class RandomMultiModalDataset(RandomDataset):
 # ShareGPT Dataset Implementation
 # -----------------------------------------------------------------------------
 
-
 class ShareGPTDataset(BenchmarkDataset):
     """
     Implements the ShareGPT dataset.  Loads data from a JSON file and generates
@@ -1051,7 +1032,6 @@ class ShareGPTDataset(BenchmarkDataset):
                                        request_id_prefix, 
                                        no_oversample)
         return samples
-
 
 def add_dataset_parser(parser: FlexibleArgumentParser):
     parser.add_argument("--seed", type=int, default=0)
@@ -1361,7 +1341,6 @@ def add_dataset_parser(parser: FlexibleArgumentParser):
         "repetition dataset.",
     )
 
-    # LongContextDataset 参数组
     long_context_group = parser.add_argument_group("long context dataset options")
     long_context_group.add_argument(
         "--long-context-discrete-lens",
@@ -1384,7 +1363,6 @@ def add_dataset_parser(parser: FlexibleArgumentParser):
         default=128,
         help="Number of output tokens per request for long context dataset.",
     )
-
 
 def get_samples(args, tokenizer) -> list[SampleRequest]:
 
@@ -1626,11 +1604,9 @@ def get_samples(args, tokenizer) -> list[SampleRequest]:
 
     return input_requests
 
-
 # -----------------------------------------------------------------------------
 # Custom Dataset Implementation
 # -----------------------------------------------------------------------------
-
 
 class CustomDataset(BenchmarkDataset):
     """
@@ -1731,11 +1707,9 @@ class CustomDataset(BenchmarkDataset):
 
         return sampled_requests
 
-
 # -----------------------------------------------------------------------------
 # Spec Bench Dataset Implementation
 # -----------------------------------------------------------------------------
-
 
 class SpecBench(CustomDataset):
     """
@@ -1776,8 +1750,7 @@ class SpecBench(CustomDataset):
         # leverage CustomDataset sample
         kwargs["skip_chat_template"] = False
         return super().sample(**kwargs)
-    
-    
+
 # -----------------------------------------------------------------------------
 # Sonnet Dataset Implementation
 # -----------------------------------------------------------------------------
@@ -1865,11 +1838,9 @@ class SonnetDataset(BenchmarkDataset):
                 ind += 1
         return samples
 
-
 # -----------------------------------------------------------------------------
 # BurstGPT Dataset Implementation
 # -----------------------------------------------------------------------------
-
 
 class BurstGPTDataset(BenchmarkDataset):
     """
@@ -1939,7 +1910,6 @@ class BurstGPTDataset(BenchmarkDataset):
                 ))
         return samples
 
-
 # -----------------------------------------------------------------------------
 # HuggingFace Dataset Base Implementation
 # -----------------------------------------------------------------------------
@@ -1975,11 +1945,9 @@ class HuggingFaceDataset(BenchmarkDataset):
         )
         self.data = self.data.shuffle(seed=self.random_seed)
 
-
 # -----------------------------------------------------------------------------
 # Conversation Dataset Implementation
 # -----------------------------------------------------------------------------
-
 
 class ConversationDataset(HuggingFaceDataset):
     """Dataset for conversation data with multimodal support."""
@@ -2039,11 +2007,9 @@ class ConversationDataset(HuggingFaceDataset):
                                        request_id_prefix, no_oversample)
         return sampled_requests
 
-
 # -----------------------------------------------------------------------------
 # Vision Arena Dataset Implementation
 # -----------------------------------------------------------------------------
-
 
 class VisionArenaDataset(HuggingFaceDataset):
     """
@@ -2099,11 +2065,9 @@ class VisionArenaDataset(HuggingFaceDataset):
                                        request_id_prefix, no_oversample)
         return sampled_requests
 
-
 # -----------------------------------------------------------------------------
 # Instruct Coder Dataset Implementation
 # -----------------------------------------------------------------------------
-
 
 class InstructCoderDataset(HuggingFaceDataset):
     """
@@ -2161,11 +2125,9 @@ class InstructCoderDataset(HuggingFaceDataset):
                                        request_id_prefix, no_oversample)
         return sampled_requests
 
-
 # -----------------------------------------------------------------------------
 # MT-Bench Dataset Implementation
 # -----------------------------------------------------------------------------
-
 
 class MTBenchDataset(HuggingFaceDataset):
     """
@@ -2223,11 +2185,9 @@ class MTBenchDataset(HuggingFaceDataset):
                                        request_id_prefix, no_oversample)
         return sampled_requests
 
-
 # -----------------------------------------------------------------------------
 # Blazedit Dataset Implementation
 # -----------------------------------------------------------------------------
-
 
 class BlazeditDataset(HuggingFaceDataset):
     """
@@ -2312,11 +2272,9 @@ Please generate the new code file in the "New file" section below.""" # noqa: E5
         
         return sampled_requests
 
-
 # -----------------------------------------------------------------------------
 # AIMO Dataset Implementation
 # -----------------------------------------------------------------------------
-
 
 class AIMODataset(HuggingFaceDataset):
     """
@@ -2368,11 +2326,9 @@ class AIMODataset(HuggingFaceDataset):
                                        request_id_prefix, no_oversample)
         return sampled_requests
 
-
 # -----------------------------------------------------------------------------
 # Next Edit Prediction Dataset Implementation
 # -----------------------------------------------------------------------------
-
 
 zeta_prompt = """### Instruction:
 You are a code completion assistant and your task is to analyze user edits and then rewrite an excerpt that the user provides, suggesting the appropriate edits within the excerpt, taking into account the cursor location.
@@ -2388,7 +2344,6 @@ You are a code completion assistant and your task is to analyze user edits and t
 ### Response:
 
 """ # noqa: E501
-
 
 def _format_zeta_prompt(
         sample: dict,
@@ -2421,7 +2376,6 @@ def _format_zeta_prompt(
     expected_output = output_focused_region
 
     return {"prompt": prompt, "expected_output": expected_output}
-
 
 class NextEditPredictionDataset(HuggingFaceDataset):
     """
@@ -2461,11 +2415,9 @@ class NextEditPredictionDataset(HuggingFaceDataset):
                                        no_oversample)
         return samples
 
-
 # -----------------------------------------------------------------------------
 # ASR Dataset Implementation
 # -----------------------------------------------------------------------------
-
 
 class ASRDataset(HuggingFaceDataset):
     """
@@ -2551,11 +2503,9 @@ class ASRDataset(HuggingFaceDataset):
                                        request_id_prefix, no_oversample)
         return sampled_requests
 
-
 # -----------------------------------------------------------------------------
 # MLPerf Dataset Implementation
 # -----------------------------------------------------------------------------
-
 
 class MLPerfDataset(HuggingFaceDataset):
     """
@@ -2636,11 +2586,9 @@ class MLPerfDataset(HuggingFaceDataset):
                                        request_id_prefix, no_oversample)
         return sampled_requests
 
-
 # -----------------------------------------------------------------------------
 # Prefix Repetition Dataset Implementation
 # -----------------------------------------------------------------------------
-
 
 class PrefixRepetitionRandomDataset(BenchmarkDataset):
     # Default values copied from benchmark_serving.py for the repeated prefix 
@@ -2719,16 +2667,12 @@ class PrefixRepetitionRandomDataset(BenchmarkDataset):
         random.shuffle(requests)
         return requests
 
-
 class LongContextDataset(BenchmarkDataset):
-    """
-    长上下文数据集，支持离散长度随机采样。
-    
-    特点：
-    - 从预定义的离散长度列表中随机选择输入长度
-    - 短文本（<= threshold）使用随机 token 序列
-    - 长文本（> threshold）从固定文件读取内容截取
-    """
+    """Long-context dataset with discrete input-length sampling.
+
+    Input lengths are sampled from a predefined list. Short prompts use random
+    token sequences, while prompts above the threshold are read from a fixed
+    input file and truncated to the requested length."""
     DEFAULT_PREFIX_LEN = 0
     DEFAULT_RANGE_RATIO = 0.0
     DEFAULT_INPUT_LEN = 1024
@@ -2831,26 +2775,19 @@ class LongContextDataset(BenchmarkDataset):
         output_len: int,
         tokenizer: PreTrainedTokenizerBase,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """
-        获取采样参数：为每个请求分配输入长度、输出长度和随机偏移量。
+        """Assign input lengths, output lengths, and random offsets.
 
-        
-        注意：input_len 和 range_ratio 参数在此实现中被忽略，
-        改为从 self.discrete_lens 中随机选择离散的输入长度。
+        This implementation ignores ``input_len`` and ``range_ratio`` and samples
+        input lengths from ``self.discrete_lens`` instead."""
 
-        """
-        # 从离散长度列表中随机选择每个请求的输入长度
         input_lens = self._rng.choice(
             self.discrete_lens, size=num_requests, replace=True
         )
-        
-        # 输出长度保持固定
+
         output_lens = np.full(num_requests, output_len, dtype=np.int64)
-        
-        # 生成随机偏移量（用于随机生成内容时产生多样性）
+
         offsets = self._rng.integers(0, tokenizer.vocab_size, size=num_requests)
-        
-        # 日志：统计各长度的分布
+
         unique, counts = np.unique(input_lens, return_counts=True)
         dist_str = ", ".join([f"{l//1000}k: {c}" for l, c in zip(unique, counts)])
         logger.info(
@@ -2874,14 +2811,10 @@ class LongContextDataset(BenchmarkDataset):
         offset: int,
         index: int,
     ) -> tuple[str, int]:
-        """
-        生成指定长度的 token 序列作为 prompt。
-        
-        根据 input_len 决定生成方式：
-        - input_len <= random_threshold: 随机生成 token 序列
-        - input_len > random_threshold: 从固定文件读取内容并截取
+        """Generate a prompt token sequence of the requested length.
 
-        """
+        Inputs at or below ``random_threshold`` use generated token IDs. Longer
+        inputs are read from the configured fixed file and truncated."""
         total_input_len = prefix_len + int(input_len)
         
         if input_len <= self.random_threshold:

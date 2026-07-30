@@ -26,7 +26,6 @@ forward_start_time: float = 0
 batchsize_logging_interval: float = envs.VLLM_LOG_BATCHSIZE_INTERVAL
 batchsize_forward_time: defaultdict = defaultdict(list)
 
-
 class BatchDescriptor(NamedTuple):
     """
     Batch descriptor for cudagraph dispatching. We should keep the num of
@@ -47,7 +46,6 @@ class BatchDescriptor(NamedTuple):
         """
         return BatchDescriptor(self.num_tokens, uniform_decode=False)
 
-
 def _compute_chunked_local_num_tokens(num_tokens_across_dp_cpu: list[int],
                                       max_num_tokens: int,
                                       chunk_idx: int) -> list[int]:
@@ -61,7 +59,6 @@ def _compute_chunked_local_num_tokens(num_tokens_across_dp_cpu: list[int],
         if local_size[i] <= 0:
             local_size[i] = 1  # ensure lockstep even if done
     return local_size
-
 
 @dataclass
 class DPMetadata:
@@ -158,9 +155,8 @@ class DPMetadata:
     def get_chunk_sizes_across_dp_rank(self) -> Optional[list[int]]:
         return self.local_sizes
 
-
 class LayerDeserializeSignal:
-    """管理每个request的每一层deserialize完成状态的信号器"""
+    """Track per-layer deserialization completion for each request."""
     
     def __init__(self):
         # key: (req_id, layer_idx) -> threading.Event
@@ -168,7 +164,7 @@ class LayerDeserializeSignal:
         self._lock = threading.Lock()
     
     def get_or_create_event(self, req_id: str, layer_idx: int) -> threading.Event:
-        """获取或创建指定request和layer的Event对象"""
+        """Get or create the event for a request layer."""
         key = (req_id, layer_idx)
         with self._lock:
             if key not in self._signals:
@@ -176,36 +172,34 @@ class LayerDeserializeSignal:
             return self._signals[key]
     
     def set_layer_ready(self, req_id: str, layer_idx: int):
-        """标记某个request的某一层已经deserialize完成"""
+        """Mark a request layer as deserialized."""
         event = self.get_or_create_event(req_id, layer_idx)
         event.set()
     
     def wait_layer_ready(self, req_id: str, layer_idx: int, timeout: float = 60.0) -> bool:
-        """等待某个request的某一层deserialize完成
-        
+        """Wait for a request layer to finish deserializing.
+
         Args:
-            req_id: 请求ID
-            layer_idx: 层索引
-            timeout: 超时时间（秒）
-            
+            req_id: Request ID.
+            layer_idx: Layer index.
+            timeout: Timeout in seconds.
+
         Returns:
-            True如果在超时前完成，False如果超时
-        """
+            True if the layer becomes ready before the timeout."""
         event = self.get_or_create_event(req_id, layer_idx)
         return event.wait(timeout=timeout)
     
     def is_layer_ready(self, req_id: str, layer_idx: int) -> bool:
-        """检查某个request的某一层是否已经deserialize完成"""
+        """Return whether a request layer has been deserialized."""
         event = self.get_or_create_event(req_id, layer_idx)
         return event.is_set()
     
     def clear_request(self, req_id: str):
-        """清除某个request的所有信号"""
+        """Remove all layer signals for a request."""
         with self._lock:
             keys_to_remove = [key for key in self._signals.keys() if key[0] == req_id]
             for key in keys_to_remove:
                 del self._signals[key]
-
 
 @dataclass
 class ForwardContext:
@@ -232,7 +226,6 @@ class ForwardContext:
             CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL], \
             f"Invalid cudagraph runtime mode: {self.cudagraph_runtime_mode}"
 
-
 _forward_context: Optional[ForwardContext] = None
 
 # Global variables for layer-wise pipeline inference
@@ -240,14 +233,12 @@ _forward_context: Optional[ForwardContext] = None
 _layer_deserialize_signal: Optional[LayerDeserializeSignal] = None
 _current_request_id: Optional[str] = None
 
-
 def get_forward_context() -> ForwardContext:
     """Get the current forward context."""
     assert _forward_context is not None, (
         "Forward context is not set. "
         "Please use `set_forward_context` to set the forward context.")
     return _forward_context
-
 
 @contextmanager
 def set_forward_context(
@@ -329,7 +320,6 @@ def set_forward_context(
 
         _forward_context = prev_context
 
-# Liang: 添加获取当前layer deserialize信号的接口
 def get_signal_for_layer() -> Optional[LayerDeserializeSignal]:
     """Get the current layer deserialize signal for pipeline inference.
     
@@ -338,7 +328,6 @@ def get_signal_for_layer() -> Optional[LayerDeserializeSignal]:
     """
     return _layer_deserialize_signal
 
-# Liang: 添加设置当前layer deserialize信号的接口
 def set_signal_for_layer(signal: Optional[LayerDeserializeSignal]) -> None:
     """Set the layer deserialize signal for pipeline inference.
     
@@ -348,7 +337,6 @@ def set_signal_for_layer(signal: Optional[LayerDeserializeSignal]) -> None:
     global _layer_deserialize_signal
     _layer_deserialize_signal = signal
 
-# Liang: 添加获取当前request id的接口
 def get_request_id() -> Optional[str]:
     """Get the current request ID for pipeline inference.
     
@@ -357,7 +345,6 @@ def get_request_id() -> Optional[str]:
     """
     return _current_request_id
 
-# Liang: 添加设置当前request id的接口
 def set_request_id(request_id: Optional[str]) -> None:
     """Set the request ID for pipeline inference.
     
@@ -367,7 +354,6 @@ def set_request_id(request_id: Optional[str]) -> None:
     global _current_request_id
     _current_request_id = request_id
 
-# Liang: 添加检查当前batch是否需要等待layer deserialize的接口
 def should_wait_for_deserialize(batch_request_ids: Optional[list[str]] = None) -> bool:
     """Check if the current forward pass should wait for layer deserialization.
     

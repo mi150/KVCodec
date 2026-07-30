@@ -213,3 +213,45 @@ Then repeat:
    cache.
 3. Restart vLLM with `kv_role: kv_consumer` and rerun the same benchmark to
    retrieve KV cache.
+
+## 9. Control the LMCache Network Bandwidth
+
+The bandwidth-control scripts are in:
+
+```text
+LMCache/examples/cachegen/bw_set/
+```
+
+- `limit_port.sh` applies a bandwidth limit to LMCache traffic. By default, it
+  limits TCP traffic on the loopback interface (`lo`) with source or destination
+  port `65434` to `6000mbit`.
+- `close_limit.sh` removes the bandwidth limit from the loopback interface.
+
+To change the bandwidth, edit the `LIMIT` value in `limit_port.sh` before
+running it. The `INTERFACE` and `PORT` variables can also be changed if LMCache
+uses a different interface or port.
+
+Apply the configured bandwidth limit:
+
+```bash
+cd /workspace/KVCodec/LMCache/examples/cachegen/bw_set
+bash limit_port.sh
+```
+
+Inspect the active traffic-control rules:
+
+```bash
+tc qdisc show dev lo
+tc class show dev lo
+tc filter show dev lo
+```
+
+Remove the bandwidth limit after the experiment:
+
+```bash
+cd /workspace/KVCodec/LMCache/examples/cachegen/bw_set
+bash close_limit.sh
+```
+
+These scripts use Linux `tc` and require `NET_ADMIN` capability. The Docker
+command in Section 1 already enables it with `--cap-add=NET_ADMIN`.

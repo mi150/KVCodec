@@ -16,14 +16,12 @@ from lmcache.v1.multiprocess_decode.ipc_utils import (
 
 GPU_ID = int(os.environ.get("TEST_GPU_ID", 0))
 
-
 def _worker_read_ipc(ipc_handle, result_queue):
     """Worker process: open IPC handle, read tensor, return checksum."""
     torch.cuda.set_device(ipc_handle.device)
     t = tensor_from_ipc(ipc_handle)
     torch.cuda.synchronize(ipc_handle.device)
     result_queue.put(t.sum().item())
-
 
 def _worker_write_ipc(ipc_handle, fill_value, done_queue):
     """Worker process: open IPC handle, write to tensor, signal done."""
@@ -32,7 +30,6 @@ def _worker_write_ipc(ipc_handle, fill_value, done_queue):
     t.fill_(fill_value)
     torch.cuda.synchronize(ipc_handle.device)
     done_queue.put(True)
-
 
 class TestDataTypes:
     def test_decode_task_picklable(self):
@@ -64,7 +61,6 @@ class TestDataTypes:
         restored = pickle.loads(pickle.dumps(result))
         assert restored.success is True
         assert restored.profile.pipeline_ms == 45.0
-
 
 class TestCudaIpc:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -122,9 +118,8 @@ class TestCudaIpc:
         torch.cuda.synchronize(GPU_ID)
         assert dst.sum().item() == 256 * 42.0
 
-
 # ---------------------------------------------------------------------------
-# Phase 0 验证: multiprocess decode does not affect inference performance
+
 # ---------------------------------------------------------------------------
 
 c_ops = pytest.importorskip("lmcache.c_ops")
@@ -136,7 +131,6 @@ KNOWN_TEST_VIDEOS = [
     os.path.join(REPO_ROOT, "LMCache", "examples", "cachegen", "480P.mp4"),
 ]
 
-
 @pytest.fixture(scope="module")
 def test_video():
     for path in KNOWN_TEST_VIDEOS:
@@ -144,18 +138,16 @@ def test_video():
             return path
     pytest.skip("No test video found")
 
-
 def _decode_worker_simple(video_path, gpu_id, done_event):
-    """独立进程：反复执行 GStreamer decode 直到 done_event 被设置。"""
+    """Decode repeatedly in a child process until ``done_event`` is set."""
     torch.cuda.set_device(gpu_id)
     torch.zeros(1, device=f"cuda:{gpu_id}")  # init CUDA context
     import lmcache.c_ops as c_ops_local
     while not done_event.is_set():
         c_ops_local.run_gst_decode_profile(video_path, gpu_id)
 
-
 def _ipc_writer_process(handle_obj, device, done_q):
-    """独立进程：通过 IPC handle 写入 arange 数据。"""
+    """Write arange data through a CUDA IPC handle in a child process."""
     torch.cuda.set_device(device)
     from lmcache.v1.multiprocess_decode.ipc_utils import tensor_from_ipc
     t = tensor_from_ipc(handle_obj)
@@ -163,17 +155,12 @@ def _ipc_writer_process(handle_obj, device, done_q):
     torch.cuda.synchronize(device)
     done_q.put(True)
 
-
 class TestMultiprocessIsolation:
-    """Phase 0 验证：多进程 decode 不影响推理 matmul 延迟。"""
+    """Verify that process-isolated decoding does not disrupt inference."""
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
     def test_inference_latency_unaffected_by_decode_process(self, test_video):
-        """
-        验证标准：
-        - 推理侧 matmul 延迟抖动 < 10% (保守阈值)
-        - decode 进程正常运行无崩溃
-        """
+        """Keep matmul latency variation below 10% while decoding runs."""
         gpu_id = GPU_ID
         device = torch.device("cuda", gpu_id)
         torch.cuda.set_device(gpu_id)
@@ -241,7 +228,7 @@ class TestMultiprocessIsolation:
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
     def test_ipc_write_correctness(self):
-        """验证子进程通过 CUDA IPC 写入的数据在主进程可见且正确。"""
+        """Verify that CUDA IPC writes are visible and correct."""
         gpu_id = GPU_ID
         torch.cuda.set_device(gpu_id)
 
@@ -260,18 +247,12 @@ class TestMultiprocessIsolation:
         expected = torch.arange(1024, dtype=torch.float32, device=f"cuda:{gpu_id}")
         assert torch.equal(dst, expected), "IPC write data mismatch"
 
-
 class TestDispatcherIntegration:
-    """验证 DecodeDispatcher 端到端工作。"""
+    """Exercise DecodeDispatcher end to end."""
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
     def test_dispatcher_decode_with_profiling(self, test_video):
-        """
-        通过 dispatcher 提交真实 decode 任务，验证：
-        1. Worker 进程正确接收任务并返回结果
-        2. Profiling 数据合理
-        3. 无 CUDA 错误
-        """
+        """Verify dispatch, profiling output, and CUDA error handling."""
         from lmcache.v1.multiprocess_decode.dispatcher import DecodeDispatcher
 
         gpu_id = int(os.environ.get("TEST_GPU_ID", 0))

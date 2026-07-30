@@ -20,7 +20,6 @@ if TYPE_CHECKING:
     from vllm.sampling_params import SamplingParams
     from vllm.v1.request import Request
 
-
 @bc_linter_include
 @dataclass
 class NewRequestData:
@@ -35,7 +34,7 @@ class NewRequestData:
     block_ids: tuple[list[int], ...]
     num_computed_tokens: int
     lora_request: Optional[LoRARequest]
-    # Liang: 添加num_new_tokens用于异步传输
+
     num_new_tokens: int
 
     @classmethod
@@ -43,7 +42,7 @@ class NewRequestData:
         cls,
         request: Request,
         block_ids: tuple[list[int], ...],
-        num_new_tokens: int=0, # Liang: 添加num_new_tokens用于异步传输
+        num_new_tokens: int=0,
     ) -> NewRequestData:
         return cls(
             req_id=request.request_id,
@@ -86,7 +85,6 @@ class NewRequestData:
                 f"lora_request={self.lora_request}"
                 ")")
 
-
 @bc_linter_include
 @dataclass
 class CachedRequestData:
@@ -115,7 +113,6 @@ class CachedRequestData:
             new_block_ids=[],
             num_computed_tokens=[],
         )
-
 
 @bc_linter_include
 @dataclass
@@ -164,5 +161,5 @@ class SchedulerOutput:
 
     # KV Cache Connector metadata.
     kv_connector_metadata: Optional[KVConnectorMetadata] = None
-    # Liang: 添加scheduled_remote_kv_reqs用于异步传输
+
     scheduled_remote_kv_reqs: list[NewRequestData] = None

@@ -46,11 +46,9 @@ from vllm.transformers_utils.tokenizer import get_tokenizer
 
 MILLISECONDS_TO_SECONDS_CONVERSION = 1000
 
-
 class TaskType(Enum):
     GENERATION = "generation"
     EMBEDDING = "embedding"
-
 
 @dataclass
 class BenchmarkMetrics:
@@ -112,7 +110,6 @@ def _get_current_request_rate(
         else:
             raise ValueError(f"Unknown ramp-up strategy: {ramp_up_strategy}")
     return request_rate
-
 
 async def get_request(
     input_requests: list[SampleRequest],
@@ -204,7 +201,6 @@ async def get_request(
                 await asyncio.sleep(sleep_interval_s)
         yield request, request_rates[request_index]
 
-
 def calculate_metrics_for_embeddings(
     outputs: list[RequestFuncOutput], 
     dur_s: float, 
@@ -248,7 +244,6 @@ def calculate_metrics_for_embeddings(
         ],
     )
     return metrics
-
 
 def calculate_metrics(
     input_requests: list[SampleRequest],
@@ -369,7 +364,6 @@ def calculate_metrics(
 
     return metrics, actual_output_lens
 
-
 async def benchmark(
     endpoint_type: str,
     api_url: str,
@@ -455,7 +449,6 @@ async def benchmark(
         extra_body=extra_body,
     )
 
-    # Liang: 影响remote cache，暂时取消
     # test_output = await wait_for_endpoint(
     #     request_func,
     #     test_input,
@@ -719,7 +712,6 @@ async def benchmark(
     await session.close()
     return result
 
-
 def check_goodput_args(args):
     # Check and parse goodput arguments
     goodput_config_dict = {}
@@ -739,7 +731,6 @@ def check_goodput_args(args):
                     "non-negative.")
     return goodput_config_dict
 
-
 def parse_goodput(slo_pairs):
     goodput_config_dict = {}
     try:
@@ -753,7 +744,6 @@ def parse_goodput(slo_pairs):
             "pairs, where the key is a metric name, and the value is a "
             "number in milliseconds.") from err
     return goodput_config_dict
-
 
 def save_to_pytorch_benchmark_format(args: argparse.Namespace,
                                      results: dict[str, Any],
@@ -778,7 +768,6 @@ def save_to_pytorch_benchmark_format(args: argparse.Namespace,
         # Don't use json suffix here as we don't want CI to pick it up
         pt_file = f"{os.path.splitext(file_name)[0]}.pytorch.json"
         write_to_json(pt_file, pt_records)
-
 
 def add_cli_args(parser: argparse.ArgumentParser):
     add_dataset_parser(parser)
@@ -970,7 +959,6 @@ def add_cli_args(parser: argparse.ArgumentParser):
         help="Specify the prefix of request id.",
     )
 
-
     sampling_group = parser.add_argument_group("sampling parameters")
     sampling_group.add_argument(
         "--top-p",
@@ -1059,10 +1047,8 @@ def add_cli_args(parser: argparse.ArgumentParser):
         "in seconds (default: 600 seconds / 10 minutes).",
     )
 
-
 def main(args: argparse.Namespace) -> dict[str, Any]:
     return asyncio.run(main_async(args))
-
 
 async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     print(args)

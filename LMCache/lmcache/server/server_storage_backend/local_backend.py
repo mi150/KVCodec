@@ -16,7 +16,6 @@ from lmcache.utils import DiskCacheMetadata, _lmcache_nvtx_annotate
 
 logger = init_logger(__name__)
 
-
 class LMSLocalBackend(LMSBackendInterface):
     """
     Cache engine for storing the KV cache of the tokens in the local cpu/gpu
@@ -74,7 +73,7 @@ class LMSLocalBackend(LMSBackendInterface):
     def put(
         self,
         key: str,
-        kv_chunk_bytes,  # 可以是bytearray或List[bytearray]
+        kv_chunk_bytes,
         blocking: bool = True,
     ) -> None:
         """
@@ -96,10 +95,9 @@ class LMSLocalBackend(LMSBackendInterface):
             logger.warn("Non-blocking is not implemented for local backend")
 
         self.update_lock.acquire()
-        
-        # 支持layer-wise存储：直接存储list或bytearray
+
         if isinstance(kv_chunk_bytes, list):
-            # 存储多个layer作为list
+
             total_size = sum(self.evictor.get_size(layer_bytes) for layer_bytes in kv_chunk_bytes)
             
             # Obtain keys to evict
@@ -121,7 +119,7 @@ class LMSLocalBackend(LMSBackendInterface):
             self.dict[key] = kv_chunk_bytes
             logger.info(f"Stored {len(kv_chunk_bytes)} layers for key {key}")
         else:
-            # 原有的单chunk存储逻辑（向后兼容）
+
             # Obtain keys to evict
             evict_keys, put_status = self.evictor.update_on_put(
                 self.dict, self.evictor.get_size(kv_chunk_bytes)
@@ -217,7 +215,6 @@ class LMSLocalBackend(LMSBackendInterface):
     
     def close(self):
         pass
-
 
 # TODO(Jiayi): need to optimize disk loading
 # current impl. with "naive open read/write" might not be efficient

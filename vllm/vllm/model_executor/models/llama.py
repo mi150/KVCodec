@@ -57,14 +57,12 @@ from .utils import (AutoWeightsLoader, PPMissingLayer, extract_layer_index,
                     make_empty_intermediate_tensors_factory, make_layers,
                     maybe_prefix)
 
-# Liang: 添加forward_context模块，用于layerwise pipeline inference
 from vllm.forward_context import (
     get_signal_for_layer, 
     get_request_id,
     should_wait_for_deserialize
 )
 
-# Liang: 添加等待特定layer deserialize的接口
 def _wait_for_layer_deserialization(layer_idx: int, need_wait: bool) -> bool:
     """Wait for a specific layer to be deserialized.
     
@@ -109,7 +107,6 @@ def _wait_for_layer_deserialization(layer_idx: int, need_wait: bool) -> bool:
     # logger.info(f"[PIPELINE] Layer {layer_idx} wait result: is_ready={is_ready}")
     return is_ready
 
-
 class LlamaMLP(nn.Module):
 
     def __init__(
@@ -148,7 +145,6 @@ class LlamaMLP(nn.Module):
         x = self.act_fn(x)
         x, _ = self.down_proj(x)
         return x
-
 
 class LlamaAttention(nn.Module):
 
@@ -287,7 +283,6 @@ class LlamaAttention(nn.Module):
             partial_rotary_factor=self.partial_rotary_factor,
         )
 
-
 class LlamaDecoderLayer(nn.Module):
 
     def __init__(
@@ -376,7 +371,6 @@ class LlamaDecoderLayer(nn.Module):
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
 
-
 @support_torch_compile
 class LlamaModel(nn.Module):
 
@@ -450,13 +444,12 @@ class LlamaModel(nn.Module):
             residual = intermediate_tensors["residual"]
 
         aux_hidden_states = []
-        
-        # Liang: 检查当前batch是否需要等待layer deserialize
+
         # need_wait = should_wait_for_deserialize()
         
         for idx, layer in enumerate(
                 islice(self.layers, self.start_layer, self.end_layer)):
-            # Liang: 等待特定layer deserialize
+
             # Signal and request_id are accessed via global state in forward_context module
             # layer_idx = self.start_layer + idx
             # _wait_for_layer_deserialization(layer_idx, need_wait)
@@ -542,7 +535,6 @@ class LlamaModel(nn.Module):
                 weight_loader(param, loaded_weight)
             loaded_params.add(name)
         return loaded_params
-
 
 class LlamaForCausalLM(nn.Module, SupportsLoRA, SupportsPP, SupportsEagle3):
     packed_modules_mapping = {

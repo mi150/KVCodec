@@ -12,7 +12,6 @@ from lmcache.v1.storage_backend.connector.base_connector import RemoteConnector
 
 logger = init_logger(__name__)
 
-
 class InstrumentedRemoteConnector(RemoteConnector):
     """
     A connector that instruments the underlying connector with
@@ -44,7 +43,6 @@ class InstrumentedRemoteConnector(RemoteConnector):
             f"in {(end - begin) * 1000:.3f}ms"
         )
 
-    # Liang: 修改get方法，添加layer_idx参数，支持layer-wise执行
     async def get(self, key: CacheEngineKey, layer_idx: Optional[int] = None) -> Optional[MemoryObj]:
         begin = time.perf_counter()
         memory_obj = await self._connector.get(key, layer_idx)

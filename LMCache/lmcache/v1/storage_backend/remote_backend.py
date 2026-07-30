@@ -26,7 +26,6 @@ from lmcache.v1.storage_backend.naive_serde import CreateSerde
 
 logger = init_logger(__name__)
 
-
 class RemoteBackend(StorageBackendInterface):
     def __init__(
         self,
@@ -387,37 +386,34 @@ class RemoteBackend(StorageBackendInterface):
         t2 = time.perf_counter()
         self.stats_monitor.update_interval_remote_time_to_get_sync((t2 - t1) * 1000)
         decompressed_memory_objs: list[Optional[MemoryObj]] = []
-        
-        # Liang: 获取transferred_sizes列表用于统计
+
         transferred_sizes = kwargs.get('transferred_sizes', None)
-        
-        # Liang: 每次deserialize完成后立即传输到GPU，减少显存占用峰值
+
         for idx, memory_obj in enumerate(memory_objs):
             if memory_obj is None:
                 decompressed_memory_objs.append(None)
             else:
                 decompressed_obj = self.deserializer.deserialize(memory_obj)
-                
-                # 立即传输到GPU，传输后立即释放对象引用以减少显存占用
+
                 if gpu_connector is not None and starts is not None and ends is not None:
                     try:
-                        # 先获取size信息用于统计
+
                         obj_size = decompressed_obj.get_size()
-                        # 立即传输到GPU
+
                         gpu_connector.to_gpu(decompressed_obj, starts[idx], ends[idx], **kwargs)
-                        # 记录已传输对象的大小
+
                         if transferred_sizes is not None:
                             transferred_sizes.append(obj_size)
-                        # 传输到GPU后立即减少引用计数，让对象被释放
+
                         decompressed_obj.ref_count_down()
-                        # 返回None，不再保留对象引用
+
                         decompressed_memory_objs.append(None)
                     except Exception as ex:
                         logger.warning(f"Failed to transfer to GPU: {ex}")
-                        # 传输失败时仍保留对象引用
+
                         decompressed_memory_objs.append(decompressed_obj)
                 else:
-                    # 没有立即传输到GPU时保留对象引用
+
                     decompressed_memory_objs.append(decompressed_obj)
                 
         t3 = time.perf_counter()
@@ -432,7 +428,6 @@ class RemoteBackend(StorageBackendInterface):
         )
         return decompressed_memory_objs
 
-    # Liang: 添加批量获取序列化数据，用于kvcodec的异步layerwise加载
     def batched_get_serialized_layer(
         self,
         key: CacheEngineKey,
@@ -484,7 +479,6 @@ class RemoteBackend(StorageBackendInterface):
             return None
         return memory_obj
 
-    # Liang: 添加批量获取序列化数据，用于kvcodec的异步layerwise加载
     def batched_get_serialized(
         self,
         keys: List[CacheEngineKey],
@@ -566,7 +560,7 @@ class RemoteBackend(StorageBackendInterface):
 
         t2 = time.perf_counter()
         self.stats_monitor.update_interval_remote_time_to_get_sync((t2 - t1) * 1000)
-        # TODO(jinghan): 保存传输时间数据到文件中以供后续计算不同带宽传输时间使用
+
         logger.info(f"Batched get serialized takes {(t2 - t1) * 1000:.6f} msec")
         
         # Return serialized data WITHOUT deserializing

@@ -56,7 +56,6 @@ from lmcache.v1.token_database import (
     TokenDatabase,
 )
 
-# Liang: 导入 TP group 用于跨 TP ranks 的同步
 try:
     from vllm.distributed.parallel_state import (
         get_tp_group,
@@ -70,10 +69,8 @@ except ImportError:
 
 logger = init_logger(__name__)
 
-
 class CacheEngineEndSignal:
     pass
-
 
 class LMCacheEngine:
     """The main class for the cache engine.
@@ -181,21 +178,17 @@ class LMCacheEngine:
         ) if config.extra_config else 5
         self._decode_dispatcher: Optional[DecodeDispatcher] = None
 
-        # Liang: 初始化serializer/deserializer缓存（仅在初始化时执行一次）
-        # 优先使用RemoteBackend中已经创建好的serializer/deserializer，避免重复初始化
         self._serializer_cache = {}
         self._deserializer_cache = {}
-        
-        # 从RemoteBackend获取已创建的serializer/deserializer
+
         remote_backend = self.storage_manager.storage_backends.get("RemoteBackend")
         if remote_backend is not None and hasattr(remote_backend, 'deserializer'):
-            # 直接使用RemoteBackend中已经创建的serializer/deserializer
+
             if self.config.remote_serde is not None:
                 self._serializer_cache[self.config.remote_serde] = remote_backend.serializer
                 self._deserializer_cache[self.config.remote_serde] = remote_backend.deserializer
                 logger.info(f"Using serializer/deserializer from RemoteBackend for method: {self.config.remote_serde}")
-        
-        # 为了向后兼容，保留remote_deserializer属性
+
         self.remote_deserializer = self._deserializer_cache.get(self.config.remote_serde) if self.config.remote_serde else None
 
         gc.collect()
@@ -214,7 +207,7 @@ class LMCacheEngine:
         return self._decode_dispatcher
 
     def _get_serializer(self, method: str):
-        """获取指定method的serializer，如果不存在则创建并缓存"""
+        """Get or lazily create the serializer for a method."""
         if method not in self._serializer_cache:
             from lmcache.v1.storage_backend.naive_serde import CreateSerde
             serializer, _ = CreateSerde(method, self.metadata, self.config)
@@ -223,7 +216,7 @@ class LMCacheEngine:
         return self._serializer_cache[method]
     
     def _get_deserializer(self, method: str):
-        """获取指定method的deserializer，如果不存在则创建并缓存"""
+        """Get or lazily create the deserializer for a method."""
         if method not in self._deserializer_cache:
             from lmcache.v1.storage_backend.naive_serde import CreateSerde
             _, deserializer = CreateSerde(method, self.metadata, self.config)
@@ -558,8 +551,6 @@ class LMCacheEngine:
         # cpu tensor for the sake of performance.
         # For example, disk->gpu is faster than disk->cpu->gpu.
         # RDMA is another example.
-        # Liang: 已将batched_to_gpu移动到_process_tokens_internal中，
-        # 在每次batched_get后立即传输，以减少显存占用峰值
 
         # TODO(Jiayi): Remove the following for loop with batched operations
         # TODO(Jiayi): Need to refactor the `remove_after_retrieve` logic.
@@ -585,7 +576,6 @@ class LMCacheEngine:
         )
         return ret_mask
 
-    # TODO(Liang): 修改成动态调度，根据当前请求，动态调整worker数量
     def _kvcodec_scheduler(self, num_videos: int) -> int:
         """KVCodec decoding scheduler to determine how many workers to use.
         
@@ -685,7 +675,7 @@ class LMCacheEngine:
             return ret_mask
 
         # Step 2: Get deserializer to decode layers
-        # Liang: 使用在__init__中初始化的deserializer，避免每次调用都重新创建
+
         assert self.remote_deserializer is not None, \
             "remote_deserializer should be initialized in __init__ when remote_serde is set"
         deserializer = self.remote_deserializer
@@ -1095,8 +1085,7 @@ class LMCacheEngine:
                 daemon=True,
             )
             worker_thread.start()
-        
-        
+
         return ret_mask
 
     @_lmcache_nvtx_annotate
@@ -1442,7 +1431,6 @@ class LMCacheEngine:
             logger.warning(f"Unsupported compression method: {method}.")
             return 0
 
-        # Liang: 使用缓存的serializer，避免重复创建
         serializer = self._get_serializer(method)
 
         num_tokens = self.lookup(
@@ -1496,7 +1484,6 @@ class LMCacheEngine:
             logger.warning(f"Unsupported decompression method: {method}.")
             return 0
 
-        # Liang: 使用缓存的deserializer，避免重复创建
         deserializer = self._get_deserializer(method)
 
         num_tokens = self.lookup(
@@ -1656,13 +1643,11 @@ class LMCacheEngine:
             chunks.append((key, memory_obj, start, end))
             tot_kv_size += memory_obj.get_size()
             ret_mask[start:end] = True
-            
-            # Liang: 立即传输到GPU以减少显存占用峰值
+
             batch_memory_objs.append(memory_obj)
             batch_starts.append(start)
             batch_ends.append(end)
 
-        # Liang: 将当前batch的所有memory_objs传输到GPU
         if len(batch_memory_objs) > 0:
             self.gpu_connector.batched_to_gpu(
                 batch_memory_objs, batch_starts, batch_ends, **kwargs
@@ -1736,12 +1721,10 @@ class LMCacheEngine:
             keys = [key for key, _, _ in blocks]
             starts = [start for _, start, _ in blocks]
             ends = [end for _, _, end in blocks]
-            
-            # Liang: 用于收集已传输到GPU的对象大小
+
             transferred_sizes = []
             kwargs_with_sizes = {**kwargs, 'transferred_sizes': transferred_sizes}
-            
-            # Liang: 传递gpu_connector和start/end信息，以便在deserialize后立即传输到GPU
+
             memory_objs = self.storage_manager.batched_get(
                 keys=keys,
                 location=location,
@@ -1756,14 +1739,12 @@ class LMCacheEngine:
             
             for (key, start, end), memory_obj in zip(blocks, memory_objs, strict=False):
                 if memory_obj is None:
-                    # Liang: None表示数据已在remote_backend中传输到GPU并释放
-                    # 这是正常情况，不是错误，跳过即可
+
                     logger.debug(f"Memory object for key {key} was transferred to GPU and released in remote_backend")
                     continue
                 reordered_chunks.append((key, memory_obj, start, end))
                 tot_kv_size += memory_obj.get_size()
-            
-            # Liang: 将已传输对象的大小加入统计
+
             tot_kv_size += sum(transferred_sizes)
 
         if last_failed_block_start is not None:
@@ -1863,7 +1844,6 @@ class LMCacheEngine:
         the data directly, but from the "active" worker (i.e., rank 0 in MLA)
         """
         return self.save_only_first_rank and not self.metadata.is_first_rank()
-
 
 class LMCacheEngineBuilder:
     _instances: Dict[str, LMCacheEngine] = {}

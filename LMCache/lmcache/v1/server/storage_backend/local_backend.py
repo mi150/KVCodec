@@ -14,7 +14,6 @@ from lmcache.v1.server.utils import LMSMemoryObj
 
 logger = init_logger(__name__)
 
-
 class LMSLocalBackend(LMSBackendInterface):
     def __init__(
         self,
@@ -48,7 +47,7 @@ class LMSLocalBackend(LMSBackendInterface):
     def put(
         self,
         client_meta: ClientMetaMessage,
-        kv_chunk_bytes,  # 可以是bytearray或List[bytearray]
+        kv_chunk_bytes,
     ) -> None:
         """
         Store KV cache data.
@@ -67,7 +66,7 @@ class LMSLocalBackend(LMSBackendInterface):
                 # Create LMSMemoryObj for each layer with its actual size
                 self.dict[client_meta.key] = [LMSMemoryObj(
                     kv_layer_bytes,
-                    len(kv_layer_bytes),  # 使用每层的实际大小
+                    len(kv_layer_bytes),
                     client_meta.fmt,
                     client_meta.dtype,
                     client_meta.shape,
@@ -76,7 +75,7 @@ class LMSLocalBackend(LMSBackendInterface):
                 # Single chunk (backward compatible)
                 self.dict[client_meta.key] = LMSMemoryObj(
                     kv_chunk_bytes,
-                    len(kv_chunk_bytes),  # 使用实际大小
+                    len(kv_chunk_bytes),
                     client_meta.fmt,
                     client_meta.dtype,
                     client_meta.shape,
@@ -90,7 +89,6 @@ class LMSLocalBackend(LMSBackendInterface):
         with self.lock:
             return self.dict.get(key, None)
 
-    # Liang: 添加get_layer方法，添加layer_idx参数，支持layer-wise执行
     @_lmcache_nvtx_annotate
     def get_layer(
         self,
@@ -116,21 +114,20 @@ class LMSLocalBackend(LMSBackendInterface):
             if isinstance(mem_obj, list):
                 if 0 <= layer_idx < len(mem_obj):
                     logger.info(f"Returning layer {layer_idx} for key {key}")
-                    return mem_obj[layer_idx]  # 返回 LMSMemoryObj
+                    return mem_obj[layer_idx]
                 else:
                     logger.warning(f"Layer index {layer_idx} out of range for key {key} (has {len(mem_obj)} layers)")
                     return None
             else:
                 # Not layer-wise storage, return whole chunk if layer_idx is 0
                 if layer_idx == 0:
-                    return mem_obj  # 返回 LMSMemoryObj
+                    return mem_obj
                 else:
                     logger.warning(f"Key {key} is not layer-wise stored, but layer_idx {layer_idx} was requested")
                     return None
 
     def close(self):
         pass
-
 
 # TODO(Jiayi): please implement the remote disk backend
 # class LMSLocalDiskBackend(LMSBackendInterface):

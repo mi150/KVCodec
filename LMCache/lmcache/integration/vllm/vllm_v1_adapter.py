@@ -65,7 +65,6 @@ if TYPE_CHECKING:
 import time
 logger = init_logger(__name__)
 
-
 @dataclass
 class LoadSpec:
     # Number of tokens cached in vLLM
@@ -75,14 +74,12 @@ class LoadSpec:
     # Whether the scheduler allow us to load the tokens
     can_load: bool
 
-
 @dataclass
 class SaveSpec:
     # Skip already saved tokens
     skip_leading_tokens: int
     # Whether the scheduler allow us to save the tokens
     can_save: bool
-
 
 @dataclass
 class DisaggSpec:
@@ -94,9 +91,7 @@ class DisaggSpec:
     is_last_prefill: bool = False
     num_transferred_tokens: int = 0
 
-
 tmp_disagg_tracker: dict[str, DisaggSpec] = {}
-
 
 def extract_request_configs(sampling_params: SamplingParams) -> Optional[dict]:
     request_configs = None
@@ -108,7 +103,6 @@ def extract_request_configs(sampling_params: SamplingParams) -> Optional[dict]:
                         request_configs = {}
                     request_configs[k] = v
     return request_configs
-
 
 @dataclass
 class RequestTracker:
@@ -239,7 +233,6 @@ class RequestTracker:
         if len(new_token_ids) == 1:
             self.is_decode_phase = True
 
-
 @dataclass
 class ReqMeta:
     # Request id
@@ -305,7 +298,6 @@ class ReqMeta:
         # Check if request_configs has lmcache.skip_save set to True
         request_skip = (tracker.request_configs or {}).get("lmcache.skip_save", False)
 
-        # Liang: 修改skip_save的判断条件，移除num_saved_tokens > 0 and input_token_len < chunk_boundary的情况
         skip_save = tracker.disagg_spec is None and (
             tracker.skip_save
             # or (tracker.num_saved_tokens > 0 and input_token_len < chunk_boundary)
@@ -394,13 +386,11 @@ class ReqMeta:
             request_configs=tracker.request_configs,
         )
 
-
 def need_gpu_interm_buffer(lmcache_config: LMCacheEngineConfig):
     if lmcache_config.enable_pd:
         return False
     else:
         return True
-
 
 def _calculate_draft_layers(vllm_config, model_config):
     num_draft_layers = 0
@@ -425,7 +415,6 @@ def _calculate_draft_layers(vllm_config, model_config):
                 )
                 num_draft_layers = 1
     return num_draft_layers
-
 
 def _init_lmcache_engine(
     lmcache_config: LMCacheEngineConfig,
@@ -545,7 +534,6 @@ def _init_lmcache_engine(
 
     return engine
 
-
 @dataclass
 class LMCacheConnectorMetadata(KVConnectorMetadata):
     requests: list[ReqMeta] = field(default_factory=list)
@@ -558,7 +546,6 @@ class LMCacheConnectorMetadata(KVConnectorMetadata):
             req_meta (ReqMeta): the request metadata.
         """
         self.requests.append(req_meta)
-
 
 class LMCacheConnectorV1Impl:
     def __init__(
@@ -694,13 +681,10 @@ class LMCacheConnectorV1Impl:
             self.api_server = None  # type: ignore[assignment]
             self.plugin_launcher = None  # type: ignore[assignment]
 
-        # Liang: 添加finished_recving for async执行
         self.finished_recving: set[str] = set()
 
-        # Liang: 添加线程池，最大并发worker为1
         self._executor = ThreadPoolExecutor(max_workers=4)
 
-        # Liang: 添加同步信号，用于layerwise pipeline inference
         from vllm.forward_context import LayerDeserializeSignal
         self.deserialize_signal = LayerDeserializeSignal()
         logger.info("Initialized LayerDeserializeSignal for pipeline inference")
@@ -712,10 +696,8 @@ class LMCacheConnectorV1Impl:
             f"{getattr(self.lmcache_engine, 'metadata', None)}"
         )
 
-        # Liang: 预分配 GPU buffer 用于 slot_mapping，避免动态 .cuda() 调用导致的 CUDA driver 锁阻塞
-        # 使用 max_num_batched_tokens 作为最大大小
         max_tokens = vllm_config.scheduler_config.max_model_len
-        # 根据 TP rank 将 buffer 初始化到对应的显卡上
+
         tp_rank = vllm_config.parallel_config.rank
         self._slot_mapping_buffer = torch.empty(
             max_tokens, dtype=torch.long, device=f"cuda:{tp_rank}"
@@ -724,24 +706,25 @@ class LMCacheConnectorV1Impl:
         logger.info(f"Pre-allocated slot_mapping buffer with size {max_tokens} on cuda:{tp_rank}")
 
     def _to_gpu_slot_mapping(self, slot_mapping: torch.Tensor) -> torch.Tensor:
-        """将 slot_mapping 复制到预分配的 GPU buffer，避免 .cuda() 导致的 CUDA driver 锁阻塞。
-        
+        """Copy slot mappings into a preallocated GPU buffer.
+
+        Reusing the buffer avoids CUDA driver lock contention from dynamic
+        ``.cuda()`` calls.
+
         Args:
-            slot_mapping: CPU 上的 slot_mapping tensor
-            
+            slot_mapping: Slot-mapping tensor on the CPU.
+
         Returns:
-            GPU 上的 slot_mapping tensor (预分配 buffer 的切片)
-        """
+            A slice of the preallocated slot-mapping buffer on the GPU."""
         n = slot_mapping.shape[0]
         if n > self._slot_mapping_buffer_size:
-            # 如果超出预分配大小，回退到 .cuda()
+
             logger.warning(f"slot_mapping size {n} exceeds buffer size {self._slot_mapping_buffer_size}, falling back to .cuda()")
             return slot_mapping.cuda(non_blocking=True)
-        # 使用 copy_ 将数据复制到预分配的 buffer
+
         dst = self._slot_mapping_buffer[:n]
         dst.copy_(slot_mapping, non_blocking=True)
         return dst
-
 
     def get_inference_info(self) -> dict:
         """Get inference information including vLLM config and related details.
@@ -857,14 +840,12 @@ class LMCacheConnectorV1Impl:
 
         self.layerwise_retrievers = []
 
-        # Liang: 找到最后一个需要加载的请求索引
         last_idx = -1
         for idx, request in enumerate(metadata.requests):
             if request.load_spec is None:
                 continue
             last_idx = idx
 
-        # Liang: 使用线程池异步执行每个请求的KV加载
         futures = []
         for idx, request in enumerate(metadata.requests):
             if request.load_spec is None:
@@ -872,7 +853,7 @@ class LMCacheConnectorV1Impl:
             
             is_last = (idx == last_idx)
             if self.config.remote_serde == "kvcodec":
-                # 提交任务到线程池
+
                 self._executor.submit(
                     self._async_start_load_kv_single_request,
                     request,
@@ -893,13 +874,12 @@ class LMCacheConnectorV1Impl:
         kvcaches: list[torch.Tensor],
         is_last: bool,
     ) -> None:
-        """在线程中异步执行单个请求的KV加载操作
-        
+        """Load one request's KV cache asynchronously in a worker thread.
+
         Args:
-            request: 请求元数据
-            kvcaches: KV缓存列表
-            is_last: 是否是最后一个请求
-        """
+            request: Request metadata.
+            kvcaches: KV-cache tensors.
+            is_last: Whether this is the final request in the batch."""
         if request.load_spec is None:
             return
 
@@ -924,12 +904,11 @@ class LMCacheConnectorV1Impl:
         token_mask[:masked_token_count] = False
 
         lmcache_cached_tokens = request.load_spec.lmcache_cached_tokens
-        
-        # Liang: 检查是否使用kvcodec或cachegen进行异步layerwise加载
+
         use_kvcodec_async = (
             self.config.remote_serde == "kvcodec"
         )
-        # Liang: 使用kvcodec进行异步layerwise加载
+
         if use_kvcodec_async:
             logger.info(f"Liang: Using kvcodec for async layerwise loading")
             # Define callback to mark request as finished after first layer
@@ -1013,9 +992,7 @@ class LMCacheConnectorV1Impl:
                     num_retrieved_tokens,
                     num_expected_tokens,
                 )
-            
-            # Liang: 将执行完成的req添加到finished_recving
-            # TODO: 修改成kvcodec的async版本
+
             if self.config.remote_serde == "kvcodec":
                 self.finished_recving.add(request.req_id)
                 logger.info(f"Liang: Added request {request.req_id} to finished_recving")
@@ -1250,7 +1227,7 @@ class LMCacheConnectorV1Impl:
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
-        # Liang: 添加finished_recving for async执行
+
         if self.config.remote_serde == "kvcodec":
             return None, self.finished_recving
         else:
@@ -1436,7 +1413,7 @@ class LMCacheConnectorV1Impl:
             self._unfinished_requests.pop(finished_req_id, None)
 
         for request in scheduler_output.scheduled_new_reqs:
-            # Liang: 避免重复track
+
             if request.req_id in self._request_trackers:
                 continue
             # Right now, we only load KV for new requests
@@ -1525,8 +1502,6 @@ class LMCacheConnectorV1Impl:
             if req_meta is not None:
                 meta.add_request(req_meta)
 
-
-        # Liang: 添加scheduled_remote_kv_reqs到meta
         for request in scheduler_output.scheduled_remote_kv_reqs:
             # Right now, we only load KV for new requests
             load_spec = self.load_specs.pop(request.req_id, None)

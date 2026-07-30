@@ -17,7 +17,6 @@ import pytest_asyncio
 from tests.utils import RemoteOpenAIServer
 from vllm.entrypoints.openai.protocol import EmbeddingResponse
 
-
 def _generate_random_text(word_count: int) -> str:
     """Generate random text with approximately the specified word count."""
     # Common English words with focus on verbs and nouns for realistic text
@@ -194,7 +193,6 @@ def _generate_random_text(word_count: int) -> str:
 
     return " ".join(result)
 
-
 MODEL_NAME = "intfloat/multilingual-e5-small"
 DTYPE = "bfloat16"
 
@@ -203,7 +201,6 @@ LONG_TEXT_1500_WORDS = _generate_random_text(1500)
 
 # Test text: Generate text with approximately 2500 words to exceed 2048 tokens
 LONG_TEXT_2500_WORDS = _generate_random_text(2500)
-
 
 @pytest.fixture(scope="module")
 def server_with_chunked_processing():
@@ -226,14 +223,12 @@ def server_with_chunked_processing():
     with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
         yield remote_server
 
-
 @pytest_asyncio.fixture
 async def client_with_chunked_processing(server_with_chunked_processing):
     """Create async client with chunking processing support."""
     async with server_with_chunked_processing.get_async_client(
     ) as async_client:
         yield async_client
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
@@ -281,7 +276,6 @@ async def test_long_text_embedding_1500_chars(
         x == 0
         for x in embedding_vector), "Embedding vector should not be all zeros"
 
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_long_text_embedding_2500_chars(
@@ -328,7 +322,6 @@ async def test_long_text_embedding_2500_chars(
         x == 0
         for x in embedding_vector), "Embedding vector should not be all zeros"
 
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_batch_long_text_embedding(
@@ -371,7 +364,6 @@ async def test_batch_long_text_embedding(
     assert embeddings.usage.prompt_tokens > 1000
     assert embeddings.usage.total_tokens == embeddings.usage.prompt_tokens
 
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_chunked_vs_normal_consistency(
@@ -402,11 +394,9 @@ async def test_chunked_vs_normal_consistency(
     assert embeddings.usage.prompt_tokens < 512
     assert embeddings.usage.total_tokens == embeddings.usage.prompt_tokens
 
-    # 验证embedding向量的有效性
     embedding_vector = embeddings.data[0].embedding
     assert all(isinstance(x, float) for x in embedding_vector)
     assert not all(x == 0 for x in embedding_vector)
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])

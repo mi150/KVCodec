@@ -28,24 +28,17 @@ from lmcache.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 
 logger = init_logger(__name__)
 
-# Liang: 添加带宽模拟器，用于模拟不同网络条件下的数据传输，不完善，后续需要优化
 class BandwidthSimulator:
-    """
-    带宽模拟器，用于模拟不同网络条件下的数据传输
-    支持设置不同的带宽限制（以字节/秒为单位）
-    
-    注意：这是真实带宽限制的模拟，不使用 token bucket，
-    因为真实网络带宽不会因为之前没有传输而允许突发流量。
-    """
+    """Simulate data transfer under a configurable bandwidth limit.
+
+    The limit is expressed in bytes per second. This intentionally does not use
+    a token bucket because idle time must not permit burst traffic."""
     def __init__(self, bandwidth_bytes_per_sec: Optional[float] = None):
-        """
+        """Initialize the bandwidth simulator.
+
         Args:
-            bandwidth_bytes_per_sec: 带宽限制（字节/秒）
-                例如: 1024*1024 = 1MB/s
-                     10*1024*1024 = 10MB/s
-                     100*1024*1024 = 100MB/s
-                     None = 无限制
-        """
+            bandwidth_bytes_per_sec: Bandwidth limit in bytes per second, or None for
+                unlimited transfer."""
         self.bandwidth_bytes_per_sec = bandwidth_bytes_per_sec
         
         if bandwidth_bytes_per_sec:
@@ -54,34 +47,27 @@ class BandwidthSimulator:
             logger.info("带宽限制器未启用（无限制）")
     
     async def throttle(self, num_bytes: int):
-        """
-        根据带宽限制添加延迟
-        
-        模拟真实网络传输：传输 num_bytes 字节需要等待 num_bytes / bandwidth 秒
-        
+        """Delay a transfer according to the configured bandwidth.
+
         Args:
-            num_bytes: 要传输的字节数
-        """
+            num_bytes: Number of bytes to transfer."""
         if self.bandwidth_bytes_per_sec is None or num_bytes == 0:
-            return  # 无限制或无数据，直接返回
-        
-        # 计算传输这些数据需要的时间
+            return
+
         wait_time = num_bytes / self.bandwidth_bytes_per_sec
         await asyncio.sleep(wait_time)
     
     def set_bandwidth(self, bandwidth_bytes_per_sec: Optional[float]):
-        """
-        动态修改带宽限制
-        
+        """Update the bandwidth limit.
+
         Args:
-            bandwidth_bytes_per_sec: 新的带宽限制（字节/秒）
-        """
+            bandwidth_bytes_per_sec: New limit in bytes per second, or None for
+                unlimited transfer."""
         self.bandwidth_bytes_per_sec = bandwidth_bytes_per_sec
         if bandwidth_bytes_per_sec:
             logger.info(f"带宽限制已更新为: {bandwidth_bytes_per_sec / (1024*1024):.2f} MB/s")
         else:
             logger.info("带宽限制已禁用")
-
 
 # TODO: performance optimization for this class, consider using C/C++/Rust
 # for communication + deserialization
@@ -92,7 +78,7 @@ class LMCServerConnector(RemoteConnector):
         port: int,
         loop: asyncio.AbstractEventLoop,
         local_cpu_backend: LocalCPUBackend,
-        bandwidth_limit_mbps: Optional[float] = 1280,  # 带宽限制（MB/s）
+        bandwidth_limit_mbps: Optional[float] = 1280,
     ):
         # NOTE(Jiayi): According to Python documentation:
         # https://docs.python.org/3/library/asyncio-eventloop.html
@@ -109,7 +95,6 @@ class LMCServerConnector(RemoteConnector):
         self.loop = loop
         self.local_cpu_backend = local_cpu_backend
 
-        # 初始化带宽模拟器
         bandwidth_bytes_per_sec = None
         if bandwidth_limit_mbps is not None:
             bandwidth_bytes_per_sec = bandwidth_limit_mbps * 1024 * 1024
@@ -135,15 +120,13 @@ class LMCServerConnector(RemoteConnector):
             return None
 
         buffer = memory_obj.byte_array
-        
-        # Liang: 检查分配的 buffer 是否足够大
-        # 在 layer-wise 模式下，服务器返回的 length 可能大于基于 shape 计算的 buffer 大小
+
         if len(buffer) < n:
             logger.info(
                 f"Allocated buffer size ({len(buffer)}) is smaller than required ({n}), "
                 f"falling back to BytesBufferMemoryObj"
             )
-            # 创建一个足够大的 bytearray 来接收数据
+
             buffer = bytearray(n)
             view = memoryview(buffer)
             start_time = time.time()
@@ -155,7 +138,7 @@ class LMCServerConnector(RemoteConnector):
             duration = time.time() - start_time
             bandwidth = received / duration / (1024 * 1024)  # MB/s
             logger.info(f"Received all data: {received} bytes in {duration:.6f} seconds (Bandwidth: {bandwidth:.2f} MB/s)")
-            # 使用 BytesBufferMemoryObj 包装，保留原始的 shape/dtype/fmt 信息
+
             return BytesBufferMemoryObj(
                 bytes(buffer),
                 MemoryObjMetadata(
@@ -170,15 +153,14 @@ class LMCServerConnector(RemoteConnector):
             )
         
         view = memoryview(buffer)
-        # Liang: 添加开始时间，用于计算接收所有数据的时间
+
         start_time = time.time()
         while received < n:
             num_bytes = self.client_socket.recv_into(view[received:], n - received)
             if num_bytes == 0:
                 return None
             received += num_bytes
-            
-            # 应用带宽限制
+
             # await self.bandwidth_simulator.throttle(num_bytes)
         duration = time.time() - start_time
         if duration > 0:
@@ -218,7 +200,6 @@ class LMCServerConnector(RemoteConnector):
             logger.warning(f"lm connector failed in exists: {e}")
             return False
 
-    # Liang: 修改put方法，添加layer_idx参数，支持layer-wise执行
     async def put(
         self,
         key: CacheEngineKey,
@@ -226,24 +207,20 @@ class LMCServerConnector(RemoteConnector):
     ):
         logger.info("Async call to put()!")
         try:
-            # 处理 memory_obj 为 list 的情况
+
             if isinstance(memory_obj, list):
-                # 构建带层信息的数据包
-                # 格式：[层数(8字节)] + [每层大小(8字节)*N] + [所有层数据]
+
                 import struct
 
                 num_layers = len(memory_obj)
                 layer_sizes = [len(layer.byte_array) for layer in memory_obj]
 
-                # 构建头部：层数 + 每层大小
-                header = struct.pack('q', num_layers)  # 8字节：层数
+                header = struct.pack('q', num_layers)
                 for size in layer_sizes:
-                    header += struct.pack('q', size)  # 每层8字节：该层大小
-                
-                # 连接所有层的数据
+                    header += struct.pack('q', size)
+
                 layer_data = b''.join([layer.byte_array for layer in memory_obj])
-                
-                # 完整数据包 = 头部 + 所有层数据
+
                 kv_bytes = header + layer_data
                 
                 kv_shape = memory_obj[0].get_shape()
@@ -252,17 +229,15 @@ class LMCServerConnector(RemoteConnector):
                 
                 logger.info(f"Sending {num_layers} layers, sizes: {layer_sizes}, total with header: {len(kv_bytes)} bytes")
             else:
-                # 兼容单个 memory_obj 的情况
-                # 使用层数=0表示非分层数据
+
                 import struct
-                header = struct.pack('q', 0)  # 层数为0表示单个chunk
+                header = struct.pack('q', 0)
                 kv_bytes = header + memory_obj.byte_array
                 
                 kv_shape = memory_obj.get_shape()
                 kv_dtype = memory_obj.get_dtype()
                 memory_format = memory_obj.get_memory_format()
-        
-            # Liang: 修改逻辑，仿真发送数据的时间
+
             async with self.async_socket_lock:
                 logger.info(f"Sending meta message for key: {key}, shape: {kv_shape}, dtype: {kv_dtype}, memory_format: {memory_format}, length: {len(kv_bytes)}")
                 meta_msg = ClientMetaMessage(
@@ -285,7 +260,7 @@ class LMCServerConnector(RemoteConnector):
             raise
 
     # TODO(Jiayi): This should be an async function
-    # Liang: 修改get方法，添加layer_idx参数，支持layer-wise执行
+
     @_lmcache_nvtx_annotate
     async def get(self, key: CacheEngineKey, layer_idx: Optional[int] = None) -> Optional[MemoryObj]:
         """
@@ -331,24 +306,11 @@ class LMCServerConnector(RemoteConnector):
     async def list(self) -> List[str]:
         pass
 
-    # Liang: 添加设置带宽限制的接口，后续修改成全局变量
     def set_bandwidth_limit(self, bandwidth_limit_mbps: Optional[float]):
-        """
-        动态设置带宽限制
-        
+        """Set the simulated bandwidth limit.
+
         Args:
-            bandwidth_limit_mbps: 带宽限制（MB/s），None 表示无限制
-        
-        Examples:
-            # 设置为 10 MB/s
-            connector.set_bandwidth_limit(10)
-            
-            # 设置为 100 MB/s
-            connector.set_bandwidth_limit(100)
-            
-            # 移除带宽限制
-            connector.set_bandwidth_limit(None)
-        """
+            bandwidth_limit_mbps: Bandwidth in MB/s, or None for unlimited transfer."""
         bandwidth_bytes_per_sec = None
         if bandwidth_limit_mbps is not None:
             bandwidth_bytes_per_sec = bandwidth_limit_mbps * 1024 * 1024

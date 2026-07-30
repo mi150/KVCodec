@@ -48,11 +48,9 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-
 # Helper function to get the class name of the backend
 def get_backend_cname(backend: StorageBackendInterface):
     return backend.__class__.__name__
-
 
 # Helper function to allocate and copy memory objects between D and H
 def allocate_and_copy_objects(
@@ -99,7 +97,6 @@ def allocate_and_copy_objects(
     stream.synchronize()
     return keys[: len(allocated_objects)], allocated_objects
 
-
 class WeightedSemaphore:
     def __init__(self, chunk_budget: int):
         # it is physically impossible to have more fragmentation than 50%
@@ -143,7 +140,6 @@ class WeightedSemaphore:
                 self._current_chunks = self._concurrent_budget_cap
             self._cond.notify_all()
 
-
 class AsyncSerializer:
     """
     Prevent race conditions where multiple batched_get's cause the local CPU
@@ -169,7 +165,6 @@ class AsyncSerializer:
             return await coro_fn
         finally:
             await self._sem.release(num_chunks)
-
 
 # TODO: extend this class to implement caching policies and eviction policies
 class StorageManager:
@@ -396,7 +391,7 @@ class StorageManager:
         for backend_name, storage_backend in self.storage_backends.items():
             if location and backend_name != location:
                 continue
-            # Liang: 传递gpu_connector和start/end信息到backend
+
             memory_objs = storage_backend.batched_get_blocking(
                 keys, 
                 gpu_connector=gpu_connector,

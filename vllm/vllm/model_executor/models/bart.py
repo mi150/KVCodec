@@ -52,7 +52,6 @@ from .utils import (AutoWeightsLoader, WeightsMapper, cast_overflow_tensors,
 
 logger = logging.get_logger(__name__)
 
-
 def get_bsz_seq_len(input_ids):
     shp = input_ids.shape
     ndim = len(shp)
@@ -60,7 +59,6 @@ def get_bsz_seq_len(input_ids):
         return 1, input_ids.numel()
     else:
         return shp[:2]
-
 
 class BartLearnedPositionalEmbedding(VocabParallelEmbedding):
     """
@@ -82,7 +80,6 @@ class BartLearnedPositionalEmbedding(VocabParallelEmbedding):
         """`input_ids' shape is expected to be [bsz x seqlen]."""
         return super().forward(positions + self.offset)
 
-
 class BartScaledWordEmbedding(VocabParallelEmbedding):
     """
     This module overrides VocabParallelEmbedding's 
@@ -98,7 +95,6 @@ class BartScaledWordEmbedding(VocabParallelEmbedding):
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         return super().forward(input_ids) * self.embed_scale
-
 
 class BartParallelLMHead(ParallelLMHead):
     """
@@ -117,7 +113,6 @@ class BartParallelLMHead(ParallelLMHead):
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         return super().forward(input_ids) / self.embed_scale
-
 
 class BartEncoderAttention(nn.Module):
 
@@ -197,7 +192,6 @@ class BartEncoderAttention(nn.Module):
         output, _ = self.out_proj(attn_output)
         return output
 
-
 class BartDecoderSelfAttention(nn.Module):
 
     def __init__(
@@ -275,7 +269,6 @@ class BartDecoderSelfAttention(nn.Module):
 
         output, _ = self.out_proj(attn_output)
         return output
-
 
 class BartCrossAttention(nn.Module):
 
@@ -355,7 +348,6 @@ class BartCrossAttention(nn.Module):
         output, _ = self.out_proj(attn_output)
         return output
 
-
 class BartEncoderLayer(nn.Module):
 
     def __init__(
@@ -427,7 +419,6 @@ class BartEncoderLayer(nn.Module):
             hidden_states = cast_overflow_tensors(hidden_states)
 
         return hidden_states
-
 
 class BartDecoderLayer(nn.Module):
 
@@ -529,7 +520,6 @@ class BartDecoderLayer(nn.Module):
 
         return hidden_states
 
-
 class BartEncoder(nn.Module):
     """
     Transformer encoder consisting of *config.encoder_layers*
@@ -607,7 +597,6 @@ class BartEncoder(nn.Module):
             hidden_states = encoder_layer(hidden_states=hidden_states)
 
         return hidden_states
-
 
 class BartDecoder(nn.Module):
     """
@@ -695,7 +684,6 @@ class BartDecoder(nn.Module):
             )
 
         return hidden_states
-
 
 class BartModel(nn.Module, SupportsQuant):
     _tied_weights_keys = [
@@ -796,7 +784,6 @@ class BartModel(nn.Module, SupportsQuant):
         loaded_params = loader.load_weights(other_weights)
         loaded_params.update(loaded_stacked_params)
         return loaded_params
-
 
 class BartForConditionalGeneration(nn.Module, SupportsV0Only, SupportsQuant):
     hf_to_vllm_mapper = WeightsMapper(
@@ -906,7 +893,6 @@ class BartForConditionalGeneration(nn.Module, SupportsV0Only, SupportsQuant):
 
         return loaded_params
 
-
 class MBartEncoderLayer(BartEncoderLayer):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -938,7 +924,6 @@ class MBartEncoderLayer(BartEncoderLayer):
             hidden_states = cast_overflow_tensors(hidden_states)
 
         return hidden_states
-
 
 class MBartDecoderLayer(BartDecoderLayer):
 
@@ -978,7 +963,6 @@ class MBartDecoderLayer(BartDecoderLayer):
         hidden_states = residual + hidden_states
 
         return hidden_states
-
 
 class MBartEncoder(nn.Module):
     """
@@ -1025,7 +1009,7 @@ class MBartEncoder(nn.Module):
         ])
 
         self.layernorm_embedding = nn.LayerNorm(embed_dim)
-        self.layer_norm = nn.LayerNorm(config.d_model)  # 改动
+        self.layer_norm = nn.LayerNorm(config.d_model)
 
     def forward(
         self,
@@ -1059,7 +1043,6 @@ class MBartEncoder(nn.Module):
 
         hidden_states = self.layer_norm(hidden_states)
         return hidden_states
-
 
 class MBartDecoder(nn.Module):
     """
@@ -1150,7 +1133,6 @@ class MBartDecoder(nn.Module):
         hidden_states = self.layer_norm(hidden_states)
         return hidden_states
 
-
 class MBartModel(nn.Module, SupportsQuant):
     _tied_weights_keys = [
         "encoder.embed_tokens.weight", "decoder.embed_tokens.weight"
@@ -1215,7 +1197,6 @@ class MBartModel(nn.Module, SupportsQuant):
             encoder_hidden_states=encoder_hidden_states)
 
         return decoder_outputs
-
 
 class MBartForConditionalGeneration(nn.Module, SupportsV0Only, SupportsQuant):
     base_model_prefix = "model"

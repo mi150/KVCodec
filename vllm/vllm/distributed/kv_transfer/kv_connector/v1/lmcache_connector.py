@@ -17,13 +17,11 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.request import Request
 
-# Liang: 修改LMCacheConnectorV1，传递remote_serde config到LMCacheConnectorV1Impl
 from lmcache.integration.vllm.utils import (
     lmcache_get_or_create_config,
 )
 
 logger = init_logger(__name__)
-
 
 class LMCacheConnectorV1(KVConnectorBase_V1):
 
@@ -132,7 +130,7 @@ class LMCacheConnectorV1(KVConnectorBase_V1):
             the number of tokens that can be loaded from the 
             external KV cache beyond what is already computed.
         """
-        # Liang: 这里依旧保持False，然后在start_load_kv中异步执行，否则调度器逻辑需要大改
+
         return self._lmcache_engine.get_num_new_matched_tokens(
             request, num_computed_tokens), False
 
